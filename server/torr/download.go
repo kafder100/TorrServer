@@ -40,6 +40,7 @@ type DownloadFileStatus struct {
 	Downloaded int64  `json:"downloaded"`
 	Complete   bool   `json:"complete"`
 	Selected   bool   `json:"selected,omitempty"`
+	Paused     bool   `json:"paused,omitempty"`
 }
 
 type DownloadStatus struct {
@@ -299,10 +300,13 @@ func StartDownload(hashHex string, index int) (*DownloadStatus, error) {
 // applyDownloadSelection marks exactly the target files as selected and clears
 // the flag on every other merged entry, so a file marked selected by an earlier
 // download is not shown as downloading when this task only targets another one.
-// A nil targetIDs selects every file.
+// Paused is cleared too: a fresh task never starts with paused entries, and a
+// resumed target must not keep its stale paused flag. A nil targetIDs selects
+// every file.
 func applyDownloadSelection(files []DownloadFileMeta, targetIDs map[int]bool) {
 	for i := range files {
 		files[i].Selected = targetIDs == nil || targetIDs[files[i].Id]
+		files[i].Paused = false
 	}
 }
 
@@ -537,10 +541,18 @@ func (t *downloadTask) addTarget(index int) (bool, error) {
 				t.files[i].Selected = true
 				metaChanged = true
 			}
+			if t.files[i].Paused {
+				t.files[i].Paused = false
+				metaChanged = true
+			}
 		}
 		for i := range t.meta.Files {
 			if !t.meta.Files[i].Selected {
 				t.meta.Files[i].Selected = true
+				metaChanged = true
+			}
+			if t.meta.Files[i].Paused {
+				t.meta.Files[i].Paused = false
 				metaChanged = true
 			}
 		}
@@ -572,6 +584,10 @@ func (t *downloadTask) addTarget(index int) (bool, error) {
 					t.files[i].Selected = true
 					metaChanged = true
 				}
+				if t.files[i].Paused {
+					t.files[i].Paused = false
+					metaChanged = true
+				}
 				if !wasTarget {
 					t.total += t.files[i].Length
 					t.downloaded += t.files[i].Downloaded
@@ -579,8 +595,15 @@ func (t *downloadTask) addTarget(index int) (bool, error) {
 				break
 			}
 			for i := range t.meta.Files {
-				if t.meta.Files[i].Id == index && !t.meta.Files[i].Selected {
+				if t.meta.Files[i].Id != index {
+					continue
+				}
+				if !t.meta.Files[i].Selected {
 					t.meta.Files[i].Selected = true
+					metaChanged = true
+				}
+				if t.meta.Files[i].Paused {
+					t.meta.Files[i].Paused = false
 					metaChanged = true
 				}
 			}
@@ -630,6 +653,7 @@ func (t *downloadTask) addFileLocked(f DownloadFileMeta) {
 	}
 	dl, complete := downloadedFileState(t.hash, f.Path, f.Length)
 	f.Selected = true
+	f.Paused = false
 	t.files = append(t.files, DownloadFileStatus{
 		Id:         f.Id,
 		Path:       f.Path,
@@ -1088,6 +1112,7 @@ func statusFromMeta(meta *DownloadMeta) *DownloadStatus {
 			Downloaded: dl,
 			Complete:   complete,
 			Selected:   f.Selected,
+			Paused:     f.Paused,
 		})
 		st.Total += f.Length
 		st.Downloaded += dl
@@ -1104,6 +1129,10 @@ func statusFromMeta(meta *DownloadMeta) *DownloadStatus {
 		st.State = DownloadPaused
 	} else {
 		st.State = DownloadPartial
+	}
+	for i := range st.Files {
+		f := &st.Files[i]
+		f.Paused = !f.Complete && (f.Paused || (st.State == DownloadPaused && f.Selected))
 	}
 	return st
 }
@@ -1174,6 +1203,64 @@ func CancelDownload(hashHex string) bool {
 	return true
 }
 
+// PauseDownload pauses an active download. The task is canceled so its torrent
+// is dropped and the partial files stay on disk, but selected incomplete files
+// are marked paused so the UI can resume them and statusFromMeta reports the
+// download as paused instead of canceled. Pausing an already inactive download
+// returns its persisted status.
+func PauseDownload(hashHex string) (*DownloadStatus, error) {
+	hash, ok := hashFromHex(hashHex)
+	if !ok {
+		return nil, fmt.Errorf("invalid hash %q", hashHex)
+	}
+	hashHex = hash.HexString()
+	downloads.mu.Lock()
+	task := downloads.tasks[hashHex]
+	downloads.mu.Unlock()
+	if task == nil {
+		if meta, err := LoadDownloadMeta(hashHex); err == nil && meta != nil {
+			return statusFromMeta(meta), nil
+		}
+		return nil, errors.New("download not found")
+	}
+
+	task.mu.Lock()
+	for i := range task.meta.Files {
+		f := &task.meta.Files[i]
+		_, complete := downloadedFileState(hashHex, f.Path, f.Length)
+		f.Paused = f.Selected && !complete
+	}
+	for i := range task.files {
+		fs := &task.files[i]
+		_, complete := downloadedFileState(hashHex, fs.Path, fs.Length)
+		fs.Paused = fs.Selected && !complete
+	}
+	metaSnap := task.metaSnapshotLocked()
+	task.mu.Unlock()
+
+	if err := saveDownloadMeta(metaSnap); err != nil {
+		log.TLogln("Download meta save error:", task.hash, err)
+	}
+	if task.cancel != nil {
+		task.cancel()
+	}
+	if task.done != nil {
+		select {
+		case <-task.done:
+		case <-time.After(10 * time.Second):
+		}
+	}
+	if st, ok := GetDownloadStatus(hashHex); ok {
+		downloads.mu.Lock()
+		active := downloads.tasks[hashHex] == task
+		downloads.mu.Unlock()
+		if !active {
+			return st, nil
+		}
+	}
+	return statusFromMeta(metaSnap), nil
+}
+
 // StopDownloadFile stops downloading one file of an active task without
 // canceling the others. The partial file and its pieces stay on disk.
 func StopDownloadFile(hashHex string, index int) (*DownloadStatus, error) {
@@ -1206,6 +1293,7 @@ func StopDownloadFile(hashHex string, index int) (*DownloadStatus, error) {
 	for i := range task.files {
 		if task.files[i].Id == index {
 			task.files[i].Selected = false
+			task.files[i].Paused = false
 			path = task.files[i].Path
 			if wasTarget {
 				task.total -= task.files[i].Length
@@ -1217,6 +1305,96 @@ func StopDownloadFile(hashHex string, index int) (*DownloadStatus, error) {
 	for i := range task.meta.Files {
 		if task.meta.Files[i].Id == index {
 			task.meta.Files[i].Selected = false
+			task.meta.Files[i].Paused = false
+			if path == "" {
+				path = task.meta.Files[i].Path
+			}
+			break
+		}
+	}
+	tor := task.dlTorrent
+	metaSnap := task.metaSnapshotLocked()
+	task.mu.Unlock()
+
+	if err := saveDownloadMeta(metaSnap); err != nil {
+		log.TLogln("Download meta save error:", task.hash, err)
+	}
+	if tor != nil && path != "" {
+		for _, f := range tor.Files() {
+			if f.Path() == path {
+				f.SetPriority(torrent.PiecePriorityNone)
+				break
+			}
+		}
+	}
+	return task.Status(), nil
+}
+
+// PauseDownloadFile stops downloading one file of an active task while keeping
+// it selected, so it is reported as paused (not stopped) and a later
+// start(index) resumes it. The partial file and its pieces stay on disk.
+func PauseDownloadFile(hashHex string, index int) (*DownloadStatus, error) {
+	hash, ok := hashFromHex(hashHex)
+	if !ok {
+		return nil, fmt.Errorf("invalid hash %q", hashHex)
+	}
+	hashHex = hash.HexString()
+	downloads.mu.Lock()
+	task := downloads.tasks[hashHex]
+	downloads.mu.Unlock()
+	if task == nil {
+		return nil, errors.New("download not found")
+	}
+
+	task.mu.Lock()
+	exists := false
+	for i := range task.files {
+		if task.files[i].Id == index {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		for i := range task.meta.Files {
+			if task.meta.Files[i].Id == index {
+				exists = true
+				break
+			}
+		}
+	}
+	if !exists {
+		task.mu.Unlock()
+		return nil, fmt.Errorf("file with id %v not found", index)
+	}
+	wasTarget := task.fileIDs == nil || task.fileIDs[index]
+	if task.fileIDs == nil {
+		ids := make(map[int]bool, len(task.files))
+		for i := range task.files {
+			if task.files[i].Id != index {
+				ids[task.files[i].Id] = true
+			}
+		}
+		task.fileIDs = ids
+	} else {
+		delete(task.fileIDs, index)
+	}
+	var path string
+	for i := range task.files {
+		if task.files[i].Id == index {
+			task.files[i].Selected = true
+			task.files[i].Paused = true
+			path = task.files[i].Path
+			if wasTarget {
+				task.total -= task.files[i].Length
+				task.downloaded -= task.files[i].Downloaded
+			}
+			break
+		}
+	}
+	for i := range task.meta.Files {
+		if task.meta.Files[i].Id == index {
+			task.meta.Files[i].Selected = true
+			task.meta.Files[i].Paused = true
 			if path == "" {
 				path = task.meta.Files[i].Path
 			}

@@ -153,6 +153,87 @@ test.each(['desktop', 'mobile'])(
   },
 )
 
+test.each(['desktop', 'mobile'])('%s pauses the whole active download', async () => {
+  const status = {
+    state: 'downloading',
+    downloaded: 0,
+    total: 100,
+    files: [{ id: 17, downloaded: 0, length: 100, selected: true }],
+  }
+  axios.get.mockResolvedValue({ data: status })
+  await act(async () => {
+    ReactDOM.render(<Table hash='sample-hash' playableFileList={files} viewedFileList={[]} />, container)
+    await Promise.resolve()
+  })
+  const statusRoot = layout('status')
+  expect(button(statusRoot, 'CancelDownload')).toBeDefined()
+  await act(async () => {
+    Simulate.click(button(statusRoot, 'PauseDownload'))
+    await Promise.resolve()
+  })
+  expect(axios.post).toHaveBeenCalledWith(expect.stringMatching(/\/downloads$/), {
+    action: 'pause',
+    hash: 'sample-hash',
+  })
+})
+
+test.each(['desktop', 'mobile'])('%s pauses a single selected file', async name => {
+  const status = {
+    state: 'downloading',
+    downloaded: 0,
+    total: 100,
+    files: [{ id: 17, downloaded: 0, length: 100, selected: true }],
+  }
+  axios.get.mockResolvedValue({ data: status })
+  await act(async () => {
+    ReactDOM.render(<Table hash='sample-hash' playableFileList={files} viewedFileList={[]} />, container)
+    await Promise.resolve()
+  })
+  const root = layout(name)
+  const pauseButton = root.querySelector('[title="PauseDownload"]')
+  expect(pauseButton).not.toBeNull()
+  await act(async () => {
+    Simulate.click(pauseButton)
+    await Promise.resolve()
+  })
+  expect(axios.post).toHaveBeenCalledWith(expect.stringMatching(/\/downloads$/), {
+    action: 'pause_file',
+    hash: 'sample-hash',
+    index: 17,
+  })
+})
+
+test.each(['desktop', 'mobile'])('%s shows a paused file in an active task as paused with resume', async name => {
+  const status = {
+    state: 'downloading',
+    downloaded: 0,
+    total: 200,
+    files: [
+      { id: 17, downloaded: 0, length: 100, selected: true, paused: true },
+      { id: 18, downloaded: 0, length: 100, selected: true, paused: false },
+    ],
+  }
+  axios.get.mockResolvedValue({ data: status })
+  await act(async () => {
+    ReactDOM.render(
+      <Table
+        hash='sample-hash'
+        playableFileList={[
+          { id: 17, path: 'Sample.mp4', length: 100 },
+          { id: 18, path: 'Sample2.mp4', length: 100 },
+        ]}
+        viewedFileList={[]}
+      />,
+      container,
+    )
+    await Promise.resolve()
+  })
+  const root = layout(name)
+  expect(root.querySelectorAll('[title="Paused"]').length).toBe(1)
+  expect(root.querySelectorAll('[title="Downloading: 0%"]').length).toBe(1)
+  expect(root.querySelectorAll('[title="Resume"]').length).toBe(1)
+})
+
 test.each(['desktop', 'mobile'])('%s unsupported media retains Open/Copy/VLC fallback', name => {
   HTMLMediaElement.prototype.canPlayType.mockReturnValue('')
   localStorage.setItem('isVlcUsed', 'true')

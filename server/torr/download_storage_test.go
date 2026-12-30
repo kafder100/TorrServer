@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -187,8 +188,10 @@ func TestDownloadStorageClearsMissingFilePieces(t *testing.T) {
 	if c := impl2.Piece(info.Piece(0)).Completion(); !c.Complete {
 		t.Fatal("piece 0 (a.bin only) should stay complete")
 	}
-	if c := impl2.Piece(info.Piece(1)).Completion(); c.Complete {
-		t.Fatal("piece 1 spans the missing b.bin and must be cleared")
+	// Piece 1 was complete before b.bin was removed and is shared with a.bin,
+	// which is still complete on disk, so it is healed back to complete.
+	if c := impl2.Piece(info.Piece(1)).Completion(); !c.Complete {
+		t.Fatal("piece 1 shared with surviving a.bin should be repaired to complete")
 	}
 	if c := impl2.Piece(info.Piece(2)).Completion(); c.Complete {
 		t.Fatal("piece 2 belongs to the missing b.bin and must be cleared")
@@ -315,5 +318,99 @@ func TestDownloadStorageRemoveFile(t *testing.T) {
 	}
 	if _, err := os.Stat(bFull); !os.IsNotExist(err) {
 		t.Fatalf("WriteAt recreated the removed file: %v", err)
+	}
+}
+
+func TestDownloadStorageRemoveFileKeepsSharedBoundaryPiece(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := metainfo.NewHashFromHex(strings.Repeat("9a", 20))
+	info := testDownloadInfo()
+	impl, err := newDownloadTorrentImpl(info, hash.HexString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer impl.Close()
+
+	for p := 0; p < info.NumPieces(); p++ {
+		piece := impl.Piece(info.Piece(p)).(*downloadPiece)
+		if _, err := piece.WriteAt(make([]byte, piece.length), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := piece.MarkComplete(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Piece 0 belongs to a.bin only; piece 1 is shared with b.bin, which is
+	// still on disk. Removing a.bin must keep piece 1 and piece 2 complete.
+	cleared := impl.removeFile("Movie/a.bin")
+	if len(cleared) != 1 || cleared[0] != 0 {
+		t.Fatalf("removeFile(a.bin) cleared %v, want [0]", cleared)
+	}
+	if c := impl.Piece(info.Piece(1)).Completion(); !c.Complete {
+		t.Fatal("shared boundary piece 1 must stay complete while b.bin exists")
+	}
+	if c := impl.Piece(info.Piece(2)).Completion(); !c.Complete {
+		t.Fatal("piece 2 belonging to b.bin must stay complete")
+	}
+
+	// Once b.bin is removed too no surviving file overlaps pieces 1 and 2.
+	cleared = impl.removeFile("Movie/b.bin")
+	if len(cleared) != 2 || cleared[0] != 1 || cleared[1] != 2 {
+		t.Fatalf("removeFile(b.bin) cleared %v, want [1 2]", cleared)
+	}
+}
+
+func TestDownloadStorageRepairsBoundaryPieceOnOpen(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := metainfo.NewHashFromHex(strings.Repeat("9b", 20))
+	info := testDownloadInfo()
+	// b.bin is complete on disk while a.bin was removed. pieces.bin lost the
+	// shared boundary piece 1 but kept piece 2 (b.bin only).
+	writeTestFullFile(t, hash.HexString(), "Movie/b.bin", 6)
+	writeTestPieces(t, hash.HexString(), []byte{0b100})
+
+	impl, err := newDownloadTorrentImpl(info, hash.HexString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := impl.Piece(info.Piece(0)).Completion(); c.Complete {
+		t.Fatal("piece 0 (missing a.bin) must stay incomplete")
+	}
+	if c := impl.Piece(info.Piece(1)).Completion(); !c.Complete {
+		t.Fatal("shared boundary piece 1 was not repaired for b.bin")
+	}
+	if c := impl.Piece(info.Piece(2)).Completion(); !c.Complete {
+		t.Fatal("piece 2 should stay complete")
+	}
+	if err := impl.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bits, err := os.ReadFile(filepath.Join(downloadDirForHash(hash.HexString()), "pieces.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bits) != 1 || bits[0] != 0b110 {
+		t.Fatalf("pieces.bin after repair = %08b, want 110", bits)
+	}
+}
+
+func TestDownloadStorageRepairSkipsBoundaryWithNeighbourOnDisk(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := metainfo.NewHashFromHex(strings.Repeat("9c", 20))
+	info := testDownloadInfo()
+	// Both files exist; piece 1 is genuinely not downloaded yet, so it must
+	// not be repaired just because b.bin has all its other pieces.
+	writeTestFullFile(t, hash.HexString(), "Movie/a.bin", 6)
+	writeTestFullFile(t, hash.HexString(), "Movie/b.bin", 6)
+	writeTestPieces(t, hash.HexString(), []byte{0b100})
+
+	impl, err := newDownloadTorrentImpl(info, hash.HexString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer impl.Close()
+	if c := impl.Piece(info.Piece(1)).Completion(); c.Complete {
+		t.Fatal("piece 1 must stay incomplete while a.bin exists on disk")
 	}
 }

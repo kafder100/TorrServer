@@ -28,11 +28,15 @@ Modifications made on 2026-12-30:
   only that file and clears the selection flag on other files; starting with index 0
   downloads all files. The selected files are
   remembered in `torrent.json` (`selected`), and an inactive download with selected
-  but incomplete files reports the `paused` state. A single file can be stopped
+  but incomplete files reports the `paused` state. A whole download can be paused
+  (`pause` action, keeps the selected files) and one file can be paused per-file
+  (`pause_file` action, keeps the file selected and reports `paused`), or stopped
   (`stop` action) without canceling the rest of the task, or removed (`remove` with
   an index) which stops it, clears its piece bits, deletes it from disk (retrying
   transient Windows file locks in the background) and drops it
   from the metadata; removing the last file deletes the download directory.
+  A boundary piece shared with a surviving neighbour file is not cleared on removal,
+  and an already cleared boundary bit is healed when the neighbour is complete on disk.
 - **Download progress log.** The server logs progress once per second in its own
   format: `Download: <hash> <downloaded> / <total> (<percent>%) Speed: ... Peers: ... [ Seeds: ... ]`.
 - **Serving downloaded files.** `/play/:hash/:id` and `/stream?...&play` serve a fully

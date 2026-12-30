@@ -71,6 +71,7 @@
   "Downloading": "Downloading",
   "Downloaded": "Downloaded",
   "CancelDownload": "Cancel download",
+  "PauseDownload": "Pauză",
   "DownloadStarted": "Download started",
   "DownloadError": "Download error",
   "DownloadTorrent": "Download torrent",

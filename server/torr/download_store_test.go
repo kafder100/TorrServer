@@ -11,6 +11,7 @@ import (
 	"server/settings"
 
 	"github.com/anacrolix/torrent/bencode"
+	"github.com/anacrolix/torrent/metainfo"
 )
 
 // setupDownloadTestDir points the download directory at a temp folder and
@@ -434,6 +435,9 @@ func TestServeDownloadedFileRejectsIncompleteBitmap(t *testing.T) {
 		t.Fatalf("saveDownloadMeta: %v", err)
 	}
 	writeTestFullFile(t, hash, "Movie/a.bin", 6)
+	// b.bin must exist on disk so its absent piece 1 is genuinely incomplete
+	// rather than the boundary left behind by a removed neighbour.
+	writeTestFullFile(t, hash, "Movie/b.bin", 6)
 
 	// Full-size file on disk, but piece 1 (a.bin[4:6]) is not complete.
 	writeTestPieces(t, hash, []byte{0b001})
@@ -455,5 +459,167 @@ func TestServeDownloadedFileRejectsIncompleteBitmap(t *testing.T) {
 	}
 	if resp.Code != http.StatusOK {
 		t.Fatalf("status %d, want %d", resp.Code, http.StatusOK)
+	}
+}
+
+func TestDownloadedFileStateHealsRemovedNeighbourBoundary(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := strings.Repeat("9d", 20)
+	info := testDownloadInfo()
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatalf("bencode.Marshal: %v", err)
+	}
+	// a.bin was removed, so only b.bin is tracked and on disk.
+	meta := &DownloadMeta{
+		Hash:      hash,
+		Name:      "Movie",
+		Created:   1,
+		InfoBytes: infoBytes,
+		Files:     []DownloadFileMeta{{Id: 2, Path: "Movie/b.bin", Length: 6}},
+	}
+	if err := saveDownloadMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFullFile(t, hash, "Movie/b.bin", 6)
+
+	// Piece 2 is complete, piece 1 is the shared boundary cleared on removal.
+	writeTestPieces(t, hash, []byte{0b100})
+	if dl, complete := downloadedFileState(hash, "Movie/b.bin", 6); dl != 6 || !complete {
+		t.Fatalf("b.bin with shared boundary cleared: downloaded=%d complete=%v, want 6/true", dl, complete)
+	}
+
+	// An interior piece missing must still report incomplete.
+	writeTestPieces(t, hash, []byte{0b010})
+	if dl, complete := downloadedFileState(hash, "Movie/b.bin", 6); dl != 2 || complete {
+		t.Fatalf("b.bin with interior piece missing: downloaded=%d complete=%v, want 2/false", dl, complete)
+	}
+}
+
+func TestDownloadedFileStateKeepsBoundaryForLiveNeighbour(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := strings.Repeat("9e", 20)
+	info := testDownloadInfo()
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatalf("bencode.Marshal: %v", err)
+	}
+	meta := &DownloadMeta{
+		Hash:      hash,
+		Name:      "Movie",
+		Created:   1,
+		InfoBytes: infoBytes,
+		Files: []DownloadFileMeta{
+			{Id: 1, Path: "Movie/a.bin", Length: 6},
+			{Id: 2, Path: "Movie/b.bin", Length: 6},
+		},
+	}
+	if err := saveDownloadMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFullFile(t, hash, "Movie/b.bin", 6)
+	writeTestPieces(t, hash, []byte{0b100})
+
+	// a.bin is still tracked even though it is not on disk yet, so piece 1
+	// may be missing because it was not downloaded rather than cleared.
+	if dl, complete := downloadedFileState(hash, "Movie/b.bin", 6); dl != 4 || complete {
+		t.Fatalf("b.bin with tracked neighbour: downloaded=%d complete=%v, want 4/false", dl, complete)
+	}
+
+	// Once the neighbour exists on disk its bytes must not be assumed present.
+	writeTestFullFile(t, hash, "Movie/a.bin", 6)
+	if dl, complete := downloadedFileState(hash, "Movie/b.bin", 6); dl != 4 || complete {
+		t.Fatalf("b.bin with neighbour on disk: downloaded=%d complete=%v, want 4/false", dl, complete)
+	}
+}
+
+func TestDownloadedFileStateShortLastPieceNotHealed(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := strings.Repeat("a0", 20)
+	// The final piece of the torrent is shorter than PieceLength. Its raw
+	// piece range extends past the file end but it is not shared with a
+	// neighbour, so it must not be healed as a boundary piece.
+	info := &metainfo.Info{
+		Name:        "Movie",
+		PieceLength: 4,
+		Files:       []metainfo.FileInfo{{Length: 10, Path: []string{"a.bin"}}},
+		Pieces:      make([]byte, 3*20),
+	}
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatalf("bencode.Marshal: %v", err)
+	}
+	meta := &DownloadMeta{
+		Hash:      hash,
+		Name:      "Movie",
+		Created:   1,
+		InfoBytes: infoBytes,
+		Files:     []DownloadFileMeta{{Id: 1, Path: "Movie/a.bin", Length: 10}},
+	}
+	if err := saveDownloadMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFullFile(t, hash, "Movie/a.bin", 10)
+	writeTestPieces(t, hash, []byte{0b011})
+	if dl, complete := downloadedFileState(hash, "Movie/a.bin", 10); dl != 8 || complete {
+		t.Fatalf("a.bin with final piece missing: downloaded=%d complete=%v, want 8/false", dl, complete)
+	}
+}
+
+func TestClearPiecesForFileOnDiskKeepsSharedBoundary(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := strings.Repeat("9f", 20)
+	info := testDownloadInfo()
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatalf("bencode.Marshal: %v", err)
+	}
+	meta := &DownloadMeta{
+		Hash:      hash,
+		Name:      "Movie",
+		Created:   1,
+		InfoBytes: infoBytes,
+		Files: []DownloadFileMeta{
+			{Id: 1, Path: "Movie/a.bin", Length: 6},
+			{Id: 2, Path: "Movie/b.bin", Length: 6},
+		},
+	}
+	if err := saveDownloadMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFullFile(t, hash, "Movie/a.bin", 6)
+	writeTestFullFile(t, hash, "Movie/b.bin", 6)
+	writeTestPieces(t, hash, []byte{0b111})
+
+	cleared := clearPiecesForFileOnDisk(hash, "Movie/a.bin")
+	if len(cleared) != 1 || cleared[0] != 0 {
+		t.Fatalf("clearPiecesForFileOnDisk cleared %v, want [0]", cleared)
+	}
+	bits, err := os.ReadFile(filepath.Join(downloadDirForHash(hash), "pieces.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bits) != 1 || bits[0] != 0b110 {
+		t.Fatalf("pieces.bin after clearing a.bin = %08b, want 110", bits)
+	}
+
+	// With b.bin gone too the shared boundary piece has no surviving owner.
+	bFull, err := downloadFilePath(hash, "Movie/b.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(bFull); err != nil {
+		t.Fatal(err)
+	}
+	cleared = clearPiecesForFileOnDisk(hash, "Movie/a.bin")
+	if len(cleared) != 1 || cleared[0] != 1 {
+		t.Fatalf("clearPiecesForFileOnDisk with neighbour gone cleared %v, want [1]", cleared)
+	}
+	bits, err = os.ReadFile(filepath.Join(downloadDirForHash(hash), "pieces.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bits) != 1 || bits[0] != 0b100 {
+		t.Fatalf("pieces.bin after neighbour removal = %08b, want 100", bits)
 	}
 }

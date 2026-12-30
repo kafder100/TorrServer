@@ -12,7 +12,7 @@ import useDownloadStatus from '../useDownloadStatus'
 
 const TorrentFunctions = memo(({ hash, viewedFileList, playableFileList, name, title, setViewedFileList }) => {
   const { t } = useTranslation()
-  const { status, start, cancel } = useDownloadStatus(hash)
+  const { status, start, cancel, pause } = useDownloadStatus(hash)
   const isDownloading = status?.state === 'queued' || status?.state === 'downloading'
   const downloadPercent = status?.total > 0 ? Math.min(100, Math.round((status.downloaded / status.total) * 100)) : 0
   const latestViewedFileId = viewedFileList?.[viewedFileList?.length - 1]
@@ -76,6 +76,9 @@ const TorrentFunctions = memo(({ hash, viewedFileList, playableFileList, name, t
           <span className='download-status-text'>
             {t('Downloading')}: {downloadPercent}%
           </span>
+          <Button onClick={pause} variant='contained' color='primary' size='large'>
+            {t('PauseDownload')}
+          </Button>
           <Button onClick={cancel} variant='contained' color='secondary' size='large'>
             {t('CancelDownload')}
           </Button>

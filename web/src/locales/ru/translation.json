@@ -71,6 +71,7 @@
   "Downloading": "Загрузка",
   "Downloaded": "Скачано",
   "CancelDownload": "Отменить загрузку",
+  "PauseDownload": "Пауза",
   "DownloadStarted": "Загрузка начата",
   "DownloadError": "Ошибка загрузки",
   "DownloadTorrent": "Скачать торрент",

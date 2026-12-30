@@ -23,6 +23,9 @@ type DownloadFileMeta struct {
 	Path     string `json:"path"`
 	Length   int64  `json:"length"`
 	Selected bool   `json:"selected,omitempty"`
+	// Paused marks a file that is still selected but was removed from the
+	// active target set, so it survives a restart as paused instead of stopped.
+	Paused bool `json:"paused,omitempty"`
 }
 
 // DownloadMeta is stored next to the downloaded files as torrent.json. It keeps
@@ -76,6 +79,46 @@ func downloadMetaFile(meta *DownloadMeta, index int) *DownloadFileMeta {
 	return nil
 }
 
+// pieceSharedWithOtherFileOnDisk reports whether a piece overlaps a torrent
+// file other than relPath that still has bytes on disk. A boundary piece can
+// span two neighbouring files, so clearing it for one file must not drop the
+// completion bit the surviving neighbour still relies on.
+func pieceSharedWithOtherFileOnDisk(hashHex string, files map[string]downloadInfoFile, relPath string, pieceStart, pieceEnd int64) bool {
+	rel := filepath.ToSlash(relPath)
+	for otherRel, of := range files {
+		if otherRel == rel || of.length <= 0 {
+			continue
+		}
+		if of.offset+of.length <= pieceStart || of.offset >= pieceEnd {
+			continue
+		}
+		full, err := downloadFilePath(hashHex, otherRel)
+		if err != nil {
+			continue
+		}
+		if st, err := os.Stat(full); err == nil && st.Size() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// pieceOverlapsTrackedFile reports whether a piece overlaps another torrent
+// file that is still listed in torrent.json. A neighbour that is still tracked
+// may simply not have been written yet, so its shared piece must not be healed.
+func pieceOverlapsTrackedFile(files map[string]downloadInfoFile, tracked map[string]bool, relPath string, pieceStart, pieceEnd int64) bool {
+	rel := filepath.ToSlash(relPath)
+	for otherRel, of := range files {
+		if otherRel == rel || of.length <= 0 || !tracked[otherRel] {
+			continue
+		}
+		if of.offset+of.length > pieceStart && of.offset < pieceEnd {
+			return true
+		}
+	}
+	return false
+}
+
 // clearPiecesForFileOnDisk clears the completion bits of every piece that
 // overlaps the file in pieces.bin. It is used when a file is removed while no
 // download storage is open for the torrent.
@@ -84,7 +127,8 @@ func clearPiecesForFileOnDisk(hashHex, relPath string) []int {
 	if !ok || info == nil || info.PieceLength <= 0 {
 		return nil
 	}
-	fi, ok := files[filepath.ToSlash(relPath)]
+	rel := filepath.ToSlash(relPath)
+	fi, ok := files[rel]
 	if !ok || fi.length <= 0 {
 		return nil
 	}
@@ -102,6 +146,10 @@ func clearPiecesForFileOnDisk(hashHex, relPath string) []int {
 		}
 		mask := byte(1 << uint(p%8))
 		if bits[p/8]&mask == 0 {
+			continue
+		}
+		pieceStart := int64(p) * info.PieceLength
+		if pieceSharedWithOtherFileOnDisk(hashHex, files, rel, pieceStart, pieceStart+info.PieceLength) {
 			continue
 		}
 		bits[p/8] &^= mask
@@ -307,28 +355,91 @@ func downloadedFileStateFromBitmap(hashHex, relPath string, length int64) (int64
 	end := fi.offset + length
 	p0 := int(start / pieceLen)
 	p1 := int((end - 1) / pieceLen)
-	var downloaded int64
-	complete := true
+	var totalLength int64
+	for _, of := range files {
+		if fileEnd := of.offset + of.length; fileEnd > totalLength {
+			totalLength = fileEnd
+		}
+	}
+	type pieceSpan struct {
+		rawStart int64
+		rawEnd   int64
+		start    int64
+		end      int64
+		boundary bool
+		ok       bool
+	}
+	spans := make([]pieceSpan, 0, p1-p0+1)
 	for p := p0; p <= p1; p++ {
-		pieceStart := int64(p) * pieceLen
-		pieceEnd := pieceStart + pieceLen
+		rawStart := int64(p) * pieceLen
+		rawEnd := rawStart + pieceLen
+		if rawEnd > totalLength {
+			rawEnd = totalLength
+		}
+		pieceStart := rawStart
 		if pieceStart < start {
 			pieceStart = start
 		}
+		pieceEnd := rawEnd
 		if pieceEnd > end {
 			pieceEnd = end
 		}
-		if p/8 >= len(bits) || bits[p/8]&(1<<uint(p%8)) == 0 {
-			complete = false
-			continue
+		sp := pieceSpan{
+			rawStart: rawStart,
+			rawEnd:   rawEnd,
+			start:    pieceStart,
+			end:      pieceEnd,
+			boundary: rawStart < start || rawEnd > end,
 		}
 		// A complete bit is only trusted when the file on disk covers the
 		// piece's end; a truncated or missing file must not report progress.
-		if size < pieceEnd-fi.offset {
+		if p/8 < len(bits) && bits[p/8]&(1<<uint(p%8)) != 0 && size >= pieceEnd-fi.offset {
+			sp.ok = true
+		}
+		spans = append(spans, sp)
+	}
+	// Removing a neighbouring file clears their shared boundary piece in
+	// pieces.bin even though this file's bytes are still on disk. The piece
+	// cannot be re-verified because the neighbour's bytes are gone, so heal it
+	// when this file is full size, every other piece is verified, and no
+	// surviving or tracked neighbour overlaps it.
+	if trackedMeta, err := LoadDownloadMeta(hashHex); err == nil && trackedMeta != nil && size == length && len(spans) > 1 {
+		tracked := make(map[string]bool, len(trackedMeta.Files))
+		for _, f := range trackedMeta.Files {
+			tracked[filepath.ToSlash(f.Path)] = true
+		}
+		for i := range spans {
+			if spans[i].ok || !spans[i].boundary {
+				continue
+			}
+			othersOK := true
+			for j := range spans {
+				if j != i && !spans[j].ok {
+					othersOK = false
+					break
+				}
+			}
+			if !othersOK {
+				continue
+			}
+			sp := &spans[i]
+			if pieceSharedWithOtherFileOnDisk(hashHex, files, relPath, sp.rawStart, sp.rawEnd) {
+				continue
+			}
+			if pieceOverlapsTrackedFile(files, tracked, relPath, sp.rawStart, sp.rawEnd) {
+				continue
+			}
+			sp.ok = true
+		}
+	}
+	var downloaded int64
+	complete := true
+	for _, sp := range spans {
+		if !sp.ok {
 			complete = false
 			continue
 		}
-		downloaded += pieceEnd - pieceStart
+		downloaded += sp.end - sp.start
 	}
 	if downloaded != length {
 		complete = false

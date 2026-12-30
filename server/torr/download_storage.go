@@ -90,6 +90,7 @@ func newDownloadTorrentImpl(info *metainfo.Info, hash string) (*downloadTorrentI
 		copy(impl.pieces, data)
 	}
 	impl.clearMissingFilePieces(info)
+	impl.repairSharedBoundaryPieces()
 	return impl, nil
 }
 
@@ -140,6 +141,88 @@ func (t *downloadTorrentImpl) findFile(rel string) *downloadStorageFile {
 	return nil
 }
 
+// pieceSharedWithSurvivingFile reports whether piece p also covers another
+// non-deleted file that still has bytes on disk. A boundary piece can span two
+// neighbouring files, so removing one must keep the bit the other relies on.
+func (t *downloadTorrentImpl) pieceSharedWithSurvivingFile(p int, removed *downloadStorageFile) bool {
+	pieceStart := int64(p) * t.pieceLength
+	pieceEnd := pieceStart + t.pieceLength
+	for i := range t.files {
+		sf := &t.files[i]
+		if sf == removed || sf.deleted || sf.length <= 0 {
+			continue
+		}
+		if sf.offset+sf.length <= pieceStart || sf.offset >= pieceEnd {
+			continue
+		}
+		if st, err := os.Stat(sf.full); err == nil && st.Size() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// repairSharedBoundaryPieces restores completion bits for boundary pieces that
+// an earlier file removal cleared even though the surviving neighbour is
+// complete on disk. The piece cannot be re-verified because the removed
+// neighbour's bytes are gone, so heal it when the surviving file has its full
+// size, every other piece is complete, and no other file on disk overlaps it.
+func (t *downloadTorrentImpl) repairSharedBoundaryPieces() {
+	if t.pieceLength <= 0 {
+		return
+	}
+	var totalLength int64
+	for i := range t.files {
+		if end := t.files[i].offset + t.files[i].length; end > totalLength {
+			totalLength = end
+		}
+	}
+	repaired := false
+	for i := range t.files {
+		sf := &t.files[i]
+		if sf.deleted || sf.length <= 0 {
+			continue
+		}
+		st, err := os.Stat(sf.full)
+		if err != nil || st.Size() != sf.length {
+			continue
+		}
+		p0 := int(sf.offset / t.pieceLength)
+		p1 := int((sf.offset + sf.length - 1) / t.pieceLength)
+		if p1-p0 < 1 {
+			continue
+		}
+		for p := p0; p <= p1; p++ {
+			if t.pieceComplete(p) {
+				continue
+			}
+			rawStart := int64(p) * t.pieceLength
+			rawEnd := rawStart + t.pieceLength
+			if rawEnd > totalLength {
+				rawEnd = totalLength
+			}
+			if rawStart >= sf.offset && rawEnd <= sf.offset+sf.length {
+				continue
+			}
+			othersComplete := true
+			for q := p0; q <= p1; q++ {
+				if q != p && !t.pieceComplete(q) {
+					othersComplete = false
+					break
+				}
+			}
+			if !othersComplete || t.pieceSharedWithSurvivingFile(p, sf) {
+				continue
+			}
+			t.setPieceComplete(p, true)
+			repaired = true
+		}
+	}
+	if repaired {
+		_ = t.flushPieces()
+	}
+}
+
 // removeFile marks a file as deleted, closes its handle and clears the
 // completion bits of every piece that overlaps it. The file on disk is left
 // untouched; the caller removes it after the storage releases the handle.
@@ -163,10 +246,11 @@ func (t *downloadTorrentImpl) removeFile(rel string) []int {
 	p1 := int((sf.offset + sf.length - 1) / t.pieceLength)
 	var cleared []int
 	for p := p0; p <= p1; p++ {
-		if t.pieceComplete(p) {
-			t.setPieceComplete(p, false)
-			cleared = append(cleared, p)
+		if !t.pieceComplete(p) || t.pieceSharedWithSurvivingFile(p, sf) {
+			continue
 		}
+		t.setPieceComplete(p, false)
+		cleared = append(cleared, p)
 	}
 	if len(cleared) > 0 {
 		_ = t.flushPieces()

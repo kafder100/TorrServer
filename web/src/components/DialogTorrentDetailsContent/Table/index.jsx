@@ -39,7 +39,7 @@ const Table = memo(
   ({ playableFileList, viewedFileList, selectedSeason, seasonAmount, hash }) => {
     const { t } = useTranslation()
     const [unsupportedPlayers, setUnsupportedPlayers] = useState({})
-    const { status, start, cancel, stop, removeFile } = useDownloadStatus(hash)
+    const { status, start, cancel, stop, removeFile, pause, pauseFile } = useDownloadStatus(hash)
     const fileStatus = new Map((status?.files || []).map(file => [file.id, file]))
     const isDownloading = status?.state === 'queued' || status?.state === 'downloading'
     const downloadPercent = status?.total > 0 ? Math.min(100, Math.round((status.downloaded / status.total) * 100)) : 0
@@ -100,7 +100,7 @@ const Table = memo(
           </>
         )
       }
-      if (fileState && isDownloading && fileState.selected) {
+      if (fileState && isDownloading && fileState.selected && !fileState.paused) {
         const percent =
           fileState.length > 0 ? Math.min(100, Math.round((fileState.downloaded / fileState.length) * 100)) : 0
         return (
@@ -112,13 +112,21 @@ const Table = memo(
               <CircularProgress size={18} variant='determinate' value={percent} />
               <span>{percent}%</span>
             </span>
+            <IconButton
+              size='small'
+              title={t('PauseDownload')}
+              aria-label={t('PauseDownload')}
+              onClick={() => pauseFile(id)}
+            >
+              <PauseCircleOutlineIcon />
+            </IconButton>
             <IconButton size='small' title={t('StopDownload')} aria-label={t('StopDownload')} onClick={() => stop(id)}>
               <StopIcon />
             </IconButton>
           </>
         )
       }
-      if (fileState && !fileState.complete && fileState.selected && !isDownloading) {
+      if (fileState && !fileState.complete && fileState.selected && (fileState.paused || !isDownloading)) {
         return (
           <>
             <span title={t('Paused')} style={{ display: 'inline-flex', alignItems: 'center' }}>
@@ -159,6 +167,9 @@ const Table = memo(
                 <span className='download-status-text'>
                   {t('Downloading')}: {downloadPercent}%
                 </span>
+                <Button onClick={pause} variant='outlined' color='primary' size='small'>
+                  {t('PauseDownload')}
+                </Button>
                 <Button onClick={cancel} variant='outlined' color='primary' size='small'>
                   {t('CancelDownload')}
                 </Button>

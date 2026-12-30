@@ -87,7 +87,7 @@ const flattenTree = (node, depth, isOpen, out = []) => {
 
 const AllFiles = memo(({ files, hash }) => {
   const { t } = useTranslation()
-  const { status, error, start, cancel, stop, removeFile } = useDownloadStatus(hash)
+  const { status, error, start, cancel, stop, removeFile, pause, pauseFile } = useDownloadStatus(hash)
   // user choices: { [dirPath]: boolean }, everything else is opened/closed by default rules
   const [overrides, setOverrides] = useState({})
   // copy menu: { anchorEl, name, path } of the row it was opened for
@@ -140,7 +140,7 @@ const AllFiles = memo(({ files, hash }) => {
         </>
       )
     }
-    if (fileState && isDownloading && fileState.selected) {
+    if (fileState && isDownloading && fileState.selected && !fileState.paused) {
       const percent =
         fileState.length > 0 ? Math.min(100, Math.round((fileState.downloaded / fileState.length) * 100)) : 0
       return (
@@ -148,6 +148,14 @@ const AllFiles = memo(({ files, hash }) => {
           <span className='tree-download-progress' title={`${t('Downloading')}: ${percent}%`}>
             <CircularProgress size={18} variant='determinate' value={percent} style={{ opacity: 1 }} />
           </span>
+          <IconButton
+            size='small'
+            title={t('PauseDownload')}
+            aria-label={t('PauseDownload')}
+            onClick={() => pauseFile(file.id)}
+          >
+            <PauseCircleOutlineIcon />
+          </IconButton>
           <IconButton
             size='small'
             title={t('StopDownload')}
@@ -159,7 +167,7 @@ const AllFiles = memo(({ files, hash }) => {
         </>
       )
     }
-    if (fileState && !fileState.complete && fileState.selected && !isDownloading) {
+    if (fileState && !fileState.complete && fileState.selected && (fileState.paused || !isDownloading)) {
       return (
         <>
           <span className='tree-download-paused' title={t('Paused')}>
@@ -213,6 +221,9 @@ const AllFiles = memo(({ files, hash }) => {
               <span className='tree-download-status'>
                 {t('Downloading')}: {downloadPercent}%
               </span>
+              <Button onClick={pause} variant='outlined' color='primary' size='small'>
+                {t('PauseDownload')}
+              </Button>
               <Button onClick={cancel} variant='outlined' color='primary' size='small'>
                 {t('CancelDownload')}
               </Button>

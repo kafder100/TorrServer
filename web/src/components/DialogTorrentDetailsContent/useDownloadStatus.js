@@ -125,5 +125,36 @@ export default function useDownloadStatus(hash) {
     [hash],
   )
 
-  return { status, error, start, cancel, stop, removeFile, refresh }
+  const pause = useCallback(() => {
+    setError(null)
+    return axios
+      .post(downloadsHost(), { action: 'pause', hash })
+      .then(({ data }) => {
+        setStatus(data)
+        return data
+      })
+      .catch(err => {
+        setError(err)
+        return null
+      })
+  }, [hash])
+
+  const pauseFile = useCallback(
+    index => {
+      setError(null)
+      return axios
+        .post(downloadsHost(), { action: 'pause_file', hash, index })
+        .then(({ data }) => {
+          setStatus(data)
+          return data
+        })
+        .catch(err => {
+          setError(err)
+          return null
+        })
+    },
+    [hash],
+  )
+
+  return { status, error, start, cancel, stop, removeFile, pause, pauseFile, refresh }
 }
