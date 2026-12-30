@@ -18,6 +18,19 @@ export const MainSectionButtonGroup = styled.div`
   }
 `
 
+export const DownloadStatusRow = styled.div`
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 20px;
+  margin-bottom: 30px;
+  font-size: 0.9em;
+
+  .download-status-text {
+    opacity: 0.8;
+  }
+`
+
 export const SmallLabel = styled.div`
   ${({
     mb,

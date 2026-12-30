@@ -41,7 +41,7 @@ export default function PrimarySettingsComponent({
   updateSettings,
 }) {
   const { t } = useTranslation()
-  const { UseDisk, TorrentsSavePath, RemoveCacheOnDrop } = settings || {}
+  const { UseDisk, TorrentsSavePath, DownloadPath, RemoveCacheOnDrop } = settings || {}
   const preloadCacheSize = Math.round((cacheSize / 100) * preloadCachePercentage)
 
   return (
@@ -107,71 +107,85 @@ export default function PrimarySettingsComponent({
         />
       </div>
 
-      {UseDisk ? (
-        <div>
-          <CacheStorageLocationLabel />
+      <div>
+        {UseDisk ? (
+          <>
+            <CacheStorageLocationLabel />
 
-          <div style={{ display: 'grid', gridAutoFlow: 'column' }}>
-            <StorageButton small onClick={() => updateSettings({ UseDisk: false })}>
-              <StorageIconWrapper small>
-                <RAMIcon color='#323637' />
+            <div style={{ display: 'grid', gridAutoFlow: 'column' }}>
+              <StorageButton small onClick={() => updateSettings({ UseDisk: false })}>
+                <StorageIconWrapper small>
+                  <RAMIcon color='#323637' />
+                </StorageIconWrapper>
+
+                <div>{t('SettingsDialog.RAM')}</div>
+              </StorageButton>
+
+              <StorageButton small selected>
+                <StorageIconWrapper small selected>
+                  <USBIcon color='#dee3e5' />
+                </StorageIconWrapper>
+
+                <div>{t('SettingsDialog.Disk')}</div>
+              </StorageButton>
+            </div>
+
+            <FormControlLabel
+              control={
+                <Switch checked={RemoveCacheOnDrop} onChange={inputForm} id='RemoveCacheOnDrop' color='secondary' />
+              }
+              label={t('SettingsDialog.RemoveCacheOnDrop')}
+              labelPlacement='start'
+            />
+            <div>
+              <small>{t('SettingsDialog.RemoveCacheOnDropDesc')}</small>
+            </div>
+            <br />
+            <TextField
+              onChange={inputForm}
+              margin='normal'
+              id='TorrentsSavePath'
+              label={t('SettingsDialog.TorrentsSavePath')}
+              value={TorrentsSavePath}
+              type='url'
+              variant='outlined'
+              fullWidth
+            />
+          </>
+        ) : (
+          <CacheStorageSelector>
+            <CacheStorageLocationLabel style={{ placeSelf: 'start', gridArea: 'label' }} />
+
+            <StorageButton selected>
+              <StorageIconWrapper selected>
+                <RAMIcon color='#dee3e5' />
               </StorageIconWrapper>
 
               <div>{t('SettingsDialog.RAM')}</div>
             </StorageButton>
 
-            <StorageButton small selected>
-              <StorageIconWrapper small selected>
-                <USBIcon color='#dee3e5' />
+            <StorageButton onClick={() => updateSettings({ UseDisk: true })}>
+              <StorageIconWrapper>
+                <USBIcon color='#323637' />
               </StorageIconWrapper>
 
               <div>{t('SettingsDialog.Disk')}</div>
             </StorageButton>
-          </div>
+          </CacheStorageSelector>
+        )}
 
-          <FormControlLabel
-            control={
-              <Switch checked={RemoveCacheOnDrop} onChange={inputForm} id='RemoveCacheOnDrop' color='secondary' />
-            }
-            label={t('SettingsDialog.RemoveCacheOnDrop')}
-            labelPlacement='start'
-          />
-          <div>
-            <small>{t('SettingsDialog.RemoveCacheOnDropDesc')}</small>
-          </div>
-          <br />
-          <TextField
-            onChange={inputForm}
-            margin='normal'
-            id='TorrentsSavePath'
-            label={t('SettingsDialog.TorrentsSavePath')}
-            value={TorrentsSavePath}
-            type='url'
-            variant='outlined'
-            fullWidth
-          />
-        </div>
-      ) : (
-        <CacheStorageSelector>
-          <CacheStorageLocationLabel style={{ placeSelf: 'start', gridArea: 'label' }} />
-
-          <StorageButton selected>
-            <StorageIconWrapper selected>
-              <RAMIcon color='#dee3e5' />
-            </StorageIconWrapper>
-
-            <div>{t('SettingsDialog.RAM')}</div>
-          </StorageButton>
-
-          <StorageButton onClick={() => updateSettings({ UseDisk: true })}>
-            <StorageIconWrapper>
-              <USBIcon color='#323637' />
-            </StorageIconWrapper>
-
-            <div>{t('SettingsDialog.Disk')}</div>
-          </StorageButton>
-        </CacheStorageSelector>
-      )}
+        <TextField
+          onChange={inputForm}
+          margin='normal'
+          id='DownloadPath'
+          label={t('SettingsDialog.DownloadPath')}
+          value={DownloadPath}
+          type='text'
+          variant='outlined'
+          fullWidth
+          helperText={t('SettingsDialog.DownloadPathHelp')}
+        />
+      </div>
     </MainSettingsContent>
   )
 }

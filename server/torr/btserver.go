@@ -75,6 +75,9 @@ func (bt *BTServer) Connect() error {
 }
 
 func (bt *BTServer) Disconnect() {
+	// Close the download client before taking bt.mu: getDownloadClient holds
+	// dlClientMu and then takes bt.mu.RLock, so the reverse order would deadlock.
+	closeDownloadClient()
 	bt.mu.Lock()
 	defer bt.mu.Unlock()
 	if bt.client != nil {

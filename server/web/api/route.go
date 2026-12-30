@@ -49,6 +49,10 @@ func SetupRoute(route gin.IRouter) {
 
 	authorized.GET("/download/:size", download)
 
+	authorized.POST("/downloads", downloads)
+	authorized.GET("/downloads", listDownloads)
+	authorized.GET("/downloads/:hash", getDownload)
+
 	if config.SearchWA {
 		route.GET("/search/*query", rutorSearch)
 	} else {

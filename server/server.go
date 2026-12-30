@@ -28,6 +28,10 @@ func Start() error {
 	if err := settings.InitSets(settings.Args.RDB, settings.Args.SearchWA); err != nil {
 		return err
 	}
+	if settings.Args.DownloadPath != "" {
+		settings.BTsets.DownloadPath = settings.Args.DownloadPath
+	}
+	log.TLogln("Download directory:", settings.DownloadDir())
 	// https checks
 	if settings.Args.Ssl {
 		// set settings ssl enabled

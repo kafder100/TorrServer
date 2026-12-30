@@ -3,6 +3,7 @@ const { protocol, hostname, port } = window.location
 let torrserverHost = process.env.REACT_APP_SERVER_HOST || `${protocol}//${hostname}${port ? `:${port}` : ''}`
 
 export const torrentsHost = () => `${torrserverHost}/torrents`
+export const downloadsHost = () => `${torrserverHost}/downloads`
 export const viewedHost = () => `${torrserverHost}/viewed`
 export const cacheHost = () => `${torrserverHost}/cache`
 export const torrentUploadHost = () => `${torrserverHost}/torrent/upload`

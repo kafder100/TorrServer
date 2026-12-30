@@ -26,6 +26,19 @@ const viewedIndicator = css`
     }
   `}
 `
+export const DownloadStatusBar = styled.div`
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 25px 0 0;
+  font-size: 0.9em;
+
+  .download-status-text {
+    opacity: 0.8;
+  }
+`
+
 export const TableStyle = styled.table`
   ${({
     theme: {

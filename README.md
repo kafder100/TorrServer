@@ -29,6 +29,10 @@
   </a>
 </p>
 
+> **Fork notice:** This is a modified fork of [YouROK/TorrServer](https://github.com/YouROK/TorrServer),
+> licensed under the GNU General Public License v3.0 (see [LICENSE](LICENSE)).
+> See [MODIFICATIONS.md](MODIFICATIONS.md) for the list of changes made on 2026-12-30.
+
 ## Introduction
 
 TorrServer is a program that allows users to view torrents online without the need for preliminary file downloading.

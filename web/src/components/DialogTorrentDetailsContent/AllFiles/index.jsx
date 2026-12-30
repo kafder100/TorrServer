@@ -1,5 +1,6 @@
 import { memo, useMemo, useState } from 'react'
-import { Button, IconButton, Menu, MenuItem } from '@material-ui/core'
+import { Button, CircularProgress, IconButton, Menu, MenuItem } from '@material-ui/core'
+import CheckCircleOutlineIcon from '@material-ui/icons/CheckCircleOutline'
 import ChevronRightIcon from '@material-ui/icons/ChevronRight'
 import ExpandMoreIcon from '@material-ui/icons/ExpandMore'
 import FileCopyOutlinedIcon from '@material-ui/icons/FileCopyOutlined'
@@ -7,11 +8,13 @@ import FolderIcon from '@material-ui/icons/Folder'
 import FolderOpenIcon from '@material-ui/icons/FolderOpen'
 import GetAppIcon from '@material-ui/icons/GetApp'
 import InsertDriveFileOutlinedIcon from '@material-ui/icons/InsertDriveFileOutlined'
+import SaveAltIcon from '@material-ui/icons/SaveAlt'
 import CopyToClipboard from 'react-copy-to-clipboard'
 import { useTranslation } from 'react-i18next'
 import { streamHost } from 'utils/Hosts'
 import { humanizeSize } from 'utils/Utils'
 
+import useDownloadStatus from '../useDownloadStatus'
 import { TreeRow, TreeToolbar, TreeWrapper } from './style'
 
 const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
@@ -80,6 +83,7 @@ const flattenTree = (node, depth, isOpen, out = []) => {
 
 const AllFiles = memo(({ files, hash }) => {
   const { t } = useTranslation()
+  const { status, error, start, cancel } = useDownloadStatus(hash)
   // user choices: { [dirPath]: boolean }, everything else is opened/closed by default rules
   const [overrides, setOverrides] = useState({})
   // copy menu: { anchorEl, name, path } of the row it was opened for
@@ -87,6 +91,10 @@ const AllFiles = memo(({ files, hash }) => {
 
   const tree = useMemo(() => buildTree(files || []), [files])
   const defaultOpen = useMemo(() => collectDefaultOpen(tree, true, 0, new Set()), [tree])
+  const fileStatus = useMemo(() => new Map((status?.files || []).map(file => [file.id, file])), [status])
+  const isDownloading = status?.state === 'queued' || status?.state === 'downloading'
+  const hasError = !!error || status?.state === 'error'
+  const downloadPercent = status?.total > 0 ? Math.min(100, Math.round((status.downloaded / status.total) * 100)) : 0
   const isOpen = dir => overrides[dir.path] ?? defaultOpen.has(dir.path)
   const rows = flattenTree(tree, 0, isOpen)
 
@@ -111,6 +119,36 @@ const AllFiles = memo(({ files, hash }) => {
 
   const formatSize = size => humanizeSize(size) || `0 ${t('B')}`
 
+  const renderServerDownload = file => {
+    const fileState = fileStatus.get(file.id)
+    if (fileState?.complete) {
+      return (
+        <span className='tree-download-done' title={t('Downloaded')}>
+          <CheckCircleOutlineIcon style={{ opacity: 1 }} />
+        </span>
+      )
+    }
+    if (fileState && fileState.downloaded > 0 && isDownloading) {
+      const percent =
+        fileState.length > 0 ? Math.min(100, Math.round((fileState.downloaded / fileState.length) * 100)) : 0
+      return (
+        <span className='tree-download-progress' title={`${t('Downloading')}: ${percent}%`}>
+          <CircularProgress size={18} variant='determinate' value={percent} style={{ opacity: 1 }} />
+        </span>
+      )
+    }
+    return (
+      <IconButton
+        size='small'
+        title={t('DownloadToServer')}
+        aria-label={t('DownloadToServer')}
+        onClick={() => start(file.id)}
+      >
+        <SaveAltIcon />
+      </IconButton>
+    )
+  }
+
   if (!files?.length) return null
 
   return (
@@ -119,16 +157,37 @@ const AllFiles = memo(({ files, hash }) => {
         <div className='tree-summary'>
           {files.length} / {formatSize(tree.size)}
         </div>
-        {tree.dirs.size > 0 && (
-          <div className='tree-buttons'>
-            <Button onClick={() => setAll(true)} variant='outlined' color='primary' size='small'>
-              {t('ExpandAll')}
-            </Button>
-            <Button onClick={() => setAll(false)} variant='outlined' color='primary' size='small'>
-              {t('CollapseAll')}
-            </Button>
-          </div>
-        )}
+        <div className='tree-buttons'>
+          {isDownloading ? (
+            <>
+              <span className='tree-download-status'>
+                {t('Downloading')}: {downloadPercent}%
+              </span>
+              <Button onClick={cancel} variant='outlined' color='primary' size='small'>
+                {t('CancelDownload')}
+              </Button>
+            </>
+          ) : status?.state === 'done' ? (
+            <span className='tree-download-status'>{t('Downloaded')}</span>
+          ) : (
+            <>
+              {hasError && <span className='tree-download-status'>{t('DownloadError')}</span>}
+              <Button onClick={() => start(0)} variant='outlined' color='primary' size='small'>
+                {t('DownloadAll')}
+              </Button>
+            </>
+          )}
+          {tree.dirs.size > 0 && (
+            <>
+              <Button onClick={() => setAll(true)} variant='outlined' color='primary' size='small'>
+                {t('ExpandAll')}
+              </Button>
+              <Button onClick={() => setAll(false)} variant='outlined' color='primary' size='small'>
+                {t('CollapseAll')}
+              </Button>
+            </>
+          )}
+        </div>
       </TreeToolbar>
 
       <TreeWrapper role='tree'>
@@ -192,6 +251,7 @@ const AllFiles = memo(({ files, hash }) => {
                     <GetAppIcon />
                   </IconButton>
                 </span>
+                <span className='tree-action'>{renderServerDownload(file)}</span>
               </span>
             </TreeRow>
           )

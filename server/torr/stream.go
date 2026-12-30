@@ -1,10 +1,11 @@
 package torr
 
 import (
-	// "context"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -42,8 +43,6 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 	// Increment active streams counter
 	streamID := atomic.AddInt32(&activeStreams, 1)
 	defer atomic.AddInt32(&activeStreams, -1)
-	// Stream disconnect timeout (same as torrent)
-	streamTimeout := sets.BTsets.TorrentDisconnectTimeout
 
 	if !t.GotInfo() {
 		http.NotFound(resp, req)
@@ -87,34 +86,6 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 		http.Error(resp, err.Error(), http.StatusForbidden)
 		return err
 	}
-	// Create reader with context for timeout
-	reader := t.NewReader(file)
-	if reader == nil {
-		// NewReader returns nil only for a torrent closed after the GotInfo check above
-		err := errors.New("cannot create torrent reader")
-		http.Error(resp, err.Error(), http.StatusServiceUnavailable)
-		return err
-	}
-	// Ensure reader is always closed
-	defer t.CloseReader(reader)
-	// A read waiting for data must end when the client goes away (players drop the
-	// connection on every seek), otherwise the reader outlives the request
-	reader.SetContext(req.Context())
-
-	if sets.BTsets.ResponsiveMode {
-		reader.SetResponsive()
-	}
-	// Log connection
-	host, port, clerr := net.SplitHostPort(req.RemoteAddr)
-
-	if sets.BTsets.EnableDebug {
-		if clerr != nil {
-			log.Printf("[Stream:%d] Connect client (Active streams: %d)", streamID, atomic.LoadInt32(&activeStreams))
-		} else {
-			log.Printf("[Stream:%d] Connect client %s:%s (Active streams: %d)",
-				streamID, host, port, atomic.LoadInt32(&activeStreams))
-		}
-	}
 
 	// Mark as viewed. An existing entry is left alone: rewriting it with its own
 	// TimeCode changes nothing, but costs a DB write (fsync) on every range request,
@@ -133,7 +104,101 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 		})
 	}
 
+	// A fully downloaded file is served from disk: no swarm, no cache, and it
+	// keeps working after the torrent is dropped or the server restarts.
+	if ServeDownloadedFile(t.Hash().HexString(), fileID, req, resp) {
+		return nil
+	}
+
+	// While a full download is active, stream through the download client: its
+	// direct-to-disk storage already holds the downloaded pieces, and the reader
+	// prioritizes the pieces around the playback position.
+	if dlTor := activeDownloadTorrent(t.Hash().HexString()); dlTor != nil {
+		var dlFile *torrent.File
+		for _, f := range dlTor.Files() {
+			if f.Path() == file.Path() {
+				dlFile = f
+				break
+			}
+		}
+		if dlFile != nil {
+			if reader := dlFile.NewReader(); reader != nil {
+				reader.SetReadahead(16 << 20)
+				if sets.BTsets.ResponsiveMode {
+					reader.SetResponsive()
+				}
+				defer reader.Close()
+				t.serveStream(file, req, resp, streamID, &ctxReader{ctx: req.Context(), r: reader})
+				return nil
+			}
+		}
+	}
+
+	// Create reader with context for timeout
+	reader := t.NewReader(file)
+	if reader == nil {
+		// NewReader returns nil only for a torrent closed after the GotInfo check above
+		err := errors.New("cannot create torrent reader")
+		http.Error(resp, err.Error(), http.StatusServiceUnavailable)
+		return err
+	}
+	// Ensure reader is always closed
+	defer t.CloseReader(reader)
+	// A read waiting for data must end when the client goes away (players drop the
+	// connection on every seek), otherwise the reader outlives the request
+	reader.SetContext(req.Context())
+
+	if sets.BTsets.ResponsiveMode {
+		reader.SetResponsive()
+	}
+	t.serveStream(file, req, resp, streamID, reader)
+	return nil
+}
+
+// serveStream writes the shared stream headers and serves the file with Range
+// support, logging the connection when debug is enabled.
+func (t *Torrent) serveStream(file *torrent.File, req *http.Request, resp http.ResponseWriter, streamID int32, reader io.ReadSeeker) {
+	// Log connection
+	host, port, clerr := net.SplitHostPort(req.RemoteAddr)
+
+	if sets.BTsets.EnableDebug {
+		if clerr != nil {
+			log.Printf("[Stream:%d] Connect client (Active streams: %d)", streamID, atomic.LoadInt32(&activeStreams))
+		} else {
+			log.Printf("[Stream:%d] Connect client %s:%s (Active streams: %d)",
+				streamID, host, port, atomic.LoadInt32(&activeStreams))
+		}
+	}
+
 	// Set response headers
+	setStreamHeaders(resp, req, t.Hash().HexString(), file.Path(), t.Timestamp)
+	http.ServeContent(resp, req, file.Path(), time.Unix(t.Timestamp, 0), newBufferedStreamReader(reader, 1<<20))
+
+	if sets.BTsets.EnableDebug {
+		if clerr != nil {
+			log.Printf("[Stream:%d] Disconnect client", streamID)
+		} else {
+			log.Printf("[Stream:%d] Disconnect client %s:%s", streamID, host, port)
+		}
+	}
+}
+
+// ctxReader makes a torrent.Reader honor the request context: http.ServeContent
+// only calls Read, so ReadContext is wired through Read.
+type ctxReader struct {
+	ctx context.Context
+	r   torrent.Reader
+}
+
+func (c *ctxReader) Read(p []byte) (int, error) { return c.r.ReadContext(c.ctx, p) }
+func (c *ctxReader) Seek(off int64, whence int) (int64, error) {
+	return c.r.Seek(off, whence)
+}
+
+// setStreamHeaders writes the response headers shared by the swarm stream and
+// the disk-backed download stream, so a player sees the same file either way.
+func setStreamHeaders(resp http.ResponseWriter, req *http.Request, hashHex, filePath string, timestamp int64) {
+	streamTimeout := sets.BTsets.TorrentDisconnectTimeout
 	resp.Header().Set("Connection", "close")
 	// Set response header for Kodi
 	resp.Header().Set("Server", "TorrServer (Portable SDK for UPnP devices)")
@@ -142,12 +207,12 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 		resp.Header().Set("X-Stream-Timeout", fmt.Sprintf("%d", streamTimeout))
 	}
 	// Add ETag
-	etag := hex.EncodeToString(fmt.Appendf(nil, "%s/%s", t.Hash().HexString(), file.Path()))
+	etag := hex.EncodeToString(fmt.Appendf(nil, "%s/%s", hashHex, filePath))
 	resp.Header().Set("ETag", httptoo.EncodeQuotedString(etag))
 	// DLNA headers
 	resp.Header().Set("transferMode.dlna.org", "Streaming")
 	// add MimeType
-	mime, err := mt.MimeTypeByPath(file.Path())
+	mime, err := mt.MimeTypeByPath(filePath)
 	if err == nil && mime.IsMedia() {
 		resp.Header().Set("content-type", mime.String())
 	}
@@ -158,36 +223,9 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 			SupportTimeSeek: true,
 		}.String())
 	}
-	// Add support for range requests
 	if req.Header.Get("Range") != "" {
 		resp.Header().Set("Accept-Ranges", "bytes")
 	}
-	// // Create a context with timeout if configured
-	// ctx := req.Context()
-	// if streamTimeout > 0 {
-	// 	var cancel context.CancelFunc
-	// 	ctx, cancel = context.WithTimeout(ctx, time.Duration(streamTimeout)*time.Second)
-	// 	defer cancel()
-	// }
-	// // Update request with new context
-	// req = req.WithContext(ctx)
-	// // Handle client disconnections better
-	// wrappedResp := &contextResponseWriter{
-	// 	ResponseWriter: resp,
-	// 	ctx:            ctx,
-	// }
-	// http.ServeContent(wrappedResp, req, file.Path(), time.Unix(t.Timestamp, 0), reader)
-
-	http.ServeContent(resp, req, file.Path(), time.Unix(t.Timestamp, 0), newBufferedStreamReader(reader, 1<<20))
-
-	if sets.BTsets.EnableDebug {
-		if clerr != nil {
-			log.Printf("[Stream:%d] Disconnect client", streamID)
-		} else {
-			log.Printf("[Stream:%d] Disconnect client %s:%s", streamID, host, port)
-		}
-	}
-	return nil
 }
 
 // GetActiveStreams returns number of currently active streams

@@ -1,9 +1,11 @@
 import ReactDOM from 'react-dom'
 import { act, Simulate } from 'react-dom/test-utils'
+import axios from 'axios'
 import Hls from 'hls.js'
 
 import Table from './index'
 
+jest.mock('axios')
 jest.mock('i18n', () => ({ t: key => key }))
 jest.mock('react-i18next', () => ({ useTranslation: () => ({ t: key => key }) }))
 jest.mock('hls.js', () => ({ isSupported: jest.fn(() => false) }))
@@ -28,6 +30,7 @@ jest.mock('./style', () => ({
   TableStyle: ({ children }) => <table data-layout='desktop'>{children}</table>,
   ShortTableWrapper: ({ children }) => <section data-layout='mobile'>{children}</section>,
   ShortTable: ({ children }) => <article>{children}</article>,
+  DownloadStatusBar: ({ children }) => <div data-layout='status'>{children}</div>,
 }))
 
 let container
@@ -44,6 +47,10 @@ const click = element => act(() => Simulate.click(element))
 beforeEach(() => {
   jest.useFakeTimers()
   localStorage.clear()
+  axios.get.mockReset()
+  axios.post.mockReset()
+  axios.get.mockReturnValue(new Promise(() => {}))
+  axios.post.mockResolvedValue({ data: {} })
   container = document.createElement('div')
   document.body.appendChild(container)
   jest.spyOn(HTMLMediaElement.prototype, 'canPlayType').mockReturnValue('probably')

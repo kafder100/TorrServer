@@ -2,7 +2,8 @@ import { streamHost } from 'utils/Hosts'
 import isEqual from 'lodash/isEqual'
 import { humanizeSize, detectStandaloneApp, isMacOS, isAppleDevice } from 'utils/Utils'
 import ptt from 'parse-torrent-title'
-import { Button } from '@material-ui/core'
+import { Button, CircularProgress } from '@material-ui/core'
+import CheckCircleOutlineIcon from '@material-ui/icons/CheckCircleOutline'
 import CopyToClipboard from 'react-copy-to-clipboard'
 import { useTranslation } from 'react-i18next'
 import {
@@ -14,7 +15,8 @@ import {
 import { externalLink, useExternalMediaBase } from 'utils/MediaBase'
 
 import VideoPlayer from '../../VideoPlayer'
-import { TableStyle, ShortTableWrapper, ShortTable } from './style'
+import useDownloadStatus from '../useDownloadStatus'
+import { TableStyle, ShortTableWrapper, ShortTable, DownloadStatusBar } from './style'
 
 const { memo, useState } = require('react')
 
@@ -33,6 +35,10 @@ const Table = memo(
   ({ playableFileList, viewedFileList, selectedSeason, seasonAmount, hash }) => {
     const { t } = useTranslation()
     const [unsupportedPlayers, setUnsupportedPlayers] = useState({})
+    const { status, start, cancel } = useDownloadStatus(hash)
+    const fileStatus = new Map((status?.files || []).map(file => [file.id, file]))
+    const isDownloading = status?.state === 'queued' || status?.state === 'downloading'
+    const downloadPercent = status?.total > 0 ? Math.min(100, Math.round((status.downloaded / status.total) * 100)) : 0
     const gstRuntime = useGStreamerRuntime()
     const mediaBase = useExternalMediaBase()
     const preloadBuffer = fileId => fetch(`${streamHost()}?link=${hash}&index=${fileId}&preload`)
@@ -73,10 +79,57 @@ const Table = memo(
         !isVlcUsed &&
         !(isMac && isIinaUsed))
 
+    const renderDownloadAction = id => {
+      const fileState = fileStatus.get(id)
+      if (fileState?.complete) {
+        return (
+          <span title={t('Downloaded')} style={{ display: 'inline-flex', alignItems: 'center' }}>
+            <CheckCircleOutlineIcon style={{ color: '#4caf50' }} />
+          </span>
+        )
+      }
+      if (fileState && fileState.downloaded > 0 && isDownloading) {
+        const percent =
+          fileState.length > 0 ? Math.min(100, Math.round((fileState.downloaded / fileState.length) * 100)) : 0
+        return (
+          <span
+            title={`${t('Downloading')}: ${percent}%`}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+          >
+            <CircularProgress size={18} variant='determinate' value={percent} />
+            <span>{percent}%</span>
+          </span>
+        )
+      }
+      return (
+        <Button onClick={() => start(id)} variant='outlined' color='primary' size='small'>
+          {t('DownloadToServer')}
+        </Button>
+      )
+    }
+
     return !playableFileList?.length ? (
       'No playable files in this torrent'
     ) : (
       <>
+        {(isDownloading || status?.state === 'done' || status?.state === 'error') && (
+          <DownloadStatusBar>
+            {isDownloading ? (
+              <>
+                <span className='download-status-text'>
+                  {t('Downloading')}: {downloadPercent}%
+                </span>
+                <Button onClick={cancel} variant='outlined' color='primary' size='small'>
+                  {t('CancelDownload')}
+                </Button>
+              </>
+            ) : status?.state === 'done' ? (
+              <span className='download-status-text'>{t('Downloaded')}</span>
+            ) : (
+              <span className='download-status-text'>{t('DownloadError')}</span>
+            )}
+          </DownloadStatusBar>
+        )}
         <TableStyle>
           <thead>
             <tr>
@@ -117,6 +170,7 @@ const Table = memo(
                         <Button onClick={() => preloadBuffer(id)} variant='outlined' color='primary' size='small'>
                           {t('Preload')}
                         </Button>
+                        {renderDownloadAction(id)}
                         {isApple && isInfuseUsed && (
                           <a style={{ textDecoration: 'none' }} href={infuseLink}>
                             <Button style={{ width: '100%' }} variant='outlined' color='primary' size='small'>
@@ -244,6 +298,7 @@ const Table = memo(
                     <Button onClick={() => preloadBuffer(id)} variant='outlined' color='primary' size='small'>
                       {t('Preload')}
                     </Button>
+                    {renderDownloadAction(id)}
 
                     {isApple && isInfuseUsed && (
                       <a style={{ textDecoration: 'none' }} href={infuseLink}>

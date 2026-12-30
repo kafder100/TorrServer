@@ -137,6 +137,13 @@ func stream(c *gin.Context) {
 		}
 	}
 
+	if play {
+		idx, _ := strconv.Atoi(indexStr)
+		if torr.ServeDownloadedFile(spec.InfoHash.HexString(), idx, c.Request, c.Writer) {
+			return
+		}
+	}
+
 	tor := torr.GetTorrent(spec.InfoHash.HexString())
 	if tor != nil {
 		title = tor.Title
@@ -254,6 +261,13 @@ func streamNoAuth(c *gin.Context) {
 		spec, err = utils.ParseLink(link)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": fmt.Errorf("error parse link: %v", err).Error()})
+			return
+		}
+	}
+
+	if play {
+		idx, _ := strconv.Atoi(indexStr)
+		if torr.ServeDownloadedFile(spec.InfoHash.HexString(), idx, c.Request, c.Writer) {
 			return
 		}
 	}

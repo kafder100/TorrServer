@@ -29,6 +29,7 @@ type torrReqJS struct {
 	Poster   string `json:"poster,omitempty"`
 	Data     string `json:"data,omitempty"`
 	SaveToDB bool   `json:"save_to_db,omitempty"`
+	Index    int    `json:"index,omitempty"`
 }
 
 // torrents godoc
@@ -80,6 +81,10 @@ func torrents(c *gin.Context) {
 	case "wipe":
 		{
 			wipeTorrents(c)
+		}
+	case "download":
+		{
+			downloadTorrent(req, c)
 		}
 	default:
 		{
@@ -221,6 +226,19 @@ func dropTorrent(req torrReqJS, c *gin.Context) {
 	torr.DropTorrent(req.Hash)
 	gstreamer.Remove(req.Hash)
 	c.Status(200)
+}
+
+func downloadTorrent(req torrReqJS, c *gin.Context) {
+	if req.Hash == "" {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "hash is empty"})
+		return
+	}
+	st, err := torr.StartDownload(req.Hash, req.Index)
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, st)
 }
 
 func wipeTorrents(c *gin.Context) {

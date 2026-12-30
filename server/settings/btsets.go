@@ -43,6 +43,7 @@ type BTSets struct {
 	UseDisk           bool
 	TorrentsSavePath  string
 	RemoveCacheOnDrop bool
+	DownloadPath      string // directory for full torrent downloads; empty = <Path>/downloads
 
 	// Torrent
 	ForceEncrypt             bool
@@ -137,6 +138,14 @@ wss://tracker.btorrent.xyz
 wss://tracker.openwebtorrent.com`
 
 var BTsets *BTSets
+
+// DownloadDir returns the directory where fully downloaded torrent files are stored.
+func DownloadDir() string {
+	if BTsets != nil && BTsets.DownloadPath != "" {
+		return BTsets.DownloadPath
+	}
+	return filepath.Join(Path, "downloads")
+}
 
 func SetBTSets(sets *BTSets) {
 	if ReadOnly {

@@ -40,8 +40,19 @@ func play(c *gin.Context) {
 		c.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}
+	hashHex := spec.InfoHash.HexString()
+	index, _ := strconv.Atoi(indexStr)
 
-	tor := torr.GetTorrent(spec.InfoHash.HexString())
+	// A fully downloaded file is served from disk, so playback keeps working
+	// after the torrent is dropped or the server restarts.
+	if torr.ServeDownloadedFile(hashHex, index, c.Request, c.Writer) {
+		return
+	}
+
+	tor := torr.GetTorrent(hashHex)
+	if tor == nil {
+		tor = torr.AddTorrentFromDownloadMeta(hashHex)
+	}
 	if tor == nil && notAuth {
 		c.Header("WWW-Authenticate", "Basic realm=Authorization Required")
 		c.AbortWithStatus(http.StatusUnauthorized)
@@ -67,14 +78,12 @@ func play(c *gin.Context) {
 	}
 
 	// find file
-	index := -1
 	if len(tor.Files()) == 1 {
 		index = 1
+	} else if ind, err := strconv.Atoi(indexStr); err == nil {
+		index = ind
 	} else {
-		ind, err := strconv.Atoi(indexStr)
-		if err == nil {
-			index = ind
-		}
+		index = -1
 	}
 	if index == -1 { // if file index not set and play file exec
 		c.AbortWithError(http.StatusBadRequest, errors.New("file \"index\" is wrong"))

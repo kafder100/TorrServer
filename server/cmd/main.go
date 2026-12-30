@@ -60,6 +60,7 @@ type args struct {
 	ForceHTTPS     bool     `arg:"--force-https" help:"redirect all HTTP requests to HTTPS (requires --ssl)"`
 	HTTPSOnly      bool     `arg:"--https-only" help:"with --ssl, don't open the plain HTTP port (--port): everything is served over HTTPS only. Players and TVs need a trusted certificate"`
 	HTTPMedia      bool     `arg:"--http-media" help:"with --force-https, keep serving media URLs (/stream, /play, playlists) over plain HTTP for players and TVs that can't use HTTPS. Stream URLs and Basic auth credentials then travel unencrypted: use on trusted networks only"`
+	DownloadPath   string   `arg:"--download-path" help:"directory for full torrent downloads (default <path>/downloads)"`
 }
 
 func (args) Version() string {
@@ -189,6 +190,7 @@ func main() {
 		ForceHTTPS:     params.ForceHTTPS,
 		HTTPMedia:      params.HTTPMedia,
 		HTTPSOnly:      params.HTTPSOnly,
+		DownloadPath:   params.DownloadPath,
 	}
 
 	if params.ProxyURL != "" {

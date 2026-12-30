@@ -30,6 +30,7 @@ type ExecArgs struct {
 	ForceHTTPS     bool
 	HTTPMedia      bool
 	HTTPSOnly      bool
+	DownloadPath   string
 }
 
 var Args *ExecArgs

@@ -18,7 +18,14 @@ export const TreeToolbar = styled.div`
 
   .tree-buttons {
     display: flex;
+    flex-wrap: wrap;
+    align-items: center;
     gap: 10px;
+  }
+
+  .tree-download-status {
+    font-size: 0.9em;
+    opacity: 0.8;
   }
 `
 
@@ -74,13 +81,22 @@ export const TreeRow = styled.div`
   .tree-actions {
     flex: none;
     display: flex;
-    width: 68px;
+    width: 102px;
     margin-left: 4px;
   }
 
   .tree-action {
     flex: none;
     width: 34px;
+  }
+
+  .tree-download-done,
+  .tree-download-progress {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
   }
 
   .tree-size {

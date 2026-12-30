@@ -1,0 +1,32 @@
+# Modifications
+
+This repository is a modified fork of [YouROK/TorrServer](https://github.com/YouROK/TorrServer)
+(upstream commit `608b05e1`, MatriX.153). It is licensed under the GNU General Public
+License v3.0 — see [LICENSE](LICENSE). All original copyright notices and attribution
+are retained.
+
+Modifications made on 2026-12-30:
+
+- **Full download to disk.** A single torrent file (for example one episode) or the
+  whole torrent can be downloaded completely to `<download-path>/<hash>/<file path>`
+  with a `torrent.json` metadata file next to it. The download directory is configured
+  with the `--download-path` CLI flag or the `DownloadPath` setting (default
+  `<path>/downloads`).
+- **Direct-to-disk download storage.** Downloads use a dedicated torrent client with a
+  custom storage implementation that writes pieces directly to the destination files.
+  The TorrServer RAM cache (`torrstor`) and preload are not used during a download.
+  Verified piece completion is persisted so interrupted downloads can be resumed.
+- **Playback during download.** When a file is played while its download is active,
+  streaming goes through the same download client and its on-disk storage. The reader
+  prioritizes pieces around the playback position (readahead), already downloaded
+  pieces are served from disk, and the full download continues after the player closes.
+- **Serving downloaded files.** `/play/:hash/:id` and `/stream?...&play` serve a fully
+  downloaded file from disk with HTTP Range support, including after the torrent is
+  dropped or the server is restarted and without any peers.
+- **Download API.** `POST /downloads` (`start`, `cancel`, `remove`), `GET /downloads`,
+  `GET /downloads/:hash`, and the `download` action on `POST /torrents`.
+- **Web UI.** Per-file and whole-torrent download buttons in the torrent details
+  (All files and Playlist tabs), download progress, cancel button, and a
+  `DownloadPath` field in Settings. Translations added for all bundled locales.
+- **Tests.** Unit tests for download path sanitization, download status, Range serving
+  from disk, and the direct-to-disk storage.

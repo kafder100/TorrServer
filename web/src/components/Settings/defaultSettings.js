@@ -3,6 +3,7 @@ export default {
   ReaderReadAHead: 95,
   PreloadCache: 50,
   UseDisk: false,
+  DownloadPath: '',
   TorrentsSavePath: '',
   RemoveCacheOnDrop: false,
   ForceEncrypt: false,
