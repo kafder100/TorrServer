@@ -244,3 +244,65 @@ test.each(['desktop', 'mobile'])('%s unsupported media retains Open/Copy/VLC fal
   expect(button(root, 'CopyLink')).toBeDefined()
   expect(root.querySelector('a[href^="vlc://"]')).not.toBeNull()
 })
+
+test.each(['desktop', 'mobile'])(
+  '%s asks before deleting an in-use file and removes on confirm',
+  async name => {
+    const status = {
+      state: 'done',
+      downloaded: 100,
+      total: 100,
+      files: [{ id: 17, downloaded: 100, length: 100, complete: true, in_use: true }],
+    }
+    axios.get.mockResolvedValue({ data: status })
+    await act(async () => {
+      ReactDOM.render(<Table hash='sample-hash' playableFileList={files} viewedFileList={[]} />, container)
+      await Promise.resolve()
+    })
+    await act(async () => {
+      Simulate.click(layout(name).querySelector('[title="DeleteFile"]'))
+    })
+    expect(axios.post).not.toHaveBeenCalled()
+    const dialog = document.querySelector('[role="dialog"]')
+    expect(dialog).not.toBeNull()
+    expect(dialog.textContent).toContain('FileInUseTitle')
+    expect(dialog.textContent).toContain('FileInUseMessage')
+    await act(async () => {
+      Simulate.click(button(dialog, 'Delete'))
+      await Promise.resolve()
+    })
+    expect(axios.post).toHaveBeenCalledWith(expect.stringMatching(/\/downloads$/), {
+      action: 'remove',
+      hash: 'sample-hash',
+      index: 17,
+    })
+    act(() => {
+      jest.advanceTimersByTime(1000)
+    })
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+  },
+)
+
+test.each(['desktop', 'mobile'])('%s deletes a file that is not in use immediately', async name => {
+  const status = {
+    state: 'done',
+    downloaded: 100,
+    total: 100,
+    files: [{ id: 17, downloaded: 100, length: 100, complete: true, in_use: false }],
+  }
+  axios.get.mockResolvedValue({ data: status })
+  await act(async () => {
+    ReactDOM.render(<Table hash='sample-hash' playableFileList={files} viewedFileList={[]} />, container)
+    await Promise.resolve()
+  })
+  await act(async () => {
+    Simulate.click(layout(name).querySelector('[title="DeleteFile"]'))
+    await Promise.resolve()
+  })
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  expect(axios.post).toHaveBeenCalledWith(expect.stringMatching(/\/downloads$/), {
+    action: 'remove',
+    hash: 'sample-hash',
+    index: 17,
+  })
+})

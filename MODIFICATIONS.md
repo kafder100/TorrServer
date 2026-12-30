@@ -38,6 +38,8 @@ Modifications made on 2026-12-30:
   from the metadata; removing the last file deletes the download directory.
   A boundary piece shared with a surviving neighbour file is not cleared on removal,
   and an already cleared boundary bit is healed when the neighbour is complete on disk.
+  Files currently being watched or read report `in_use` in the download status, and
+  the UI asks for confirmation before deleting such a file.
 - **Download progress log.** The server logs progress once per second in its own
   format: `Download: <hash> <downloaded> / <total> (<percent>%) Speed: ... Peers: ... [ Seeds: ... ]`.
 - **Serving downloaded files.** `/play/:hash/:id` and `/stream?...&play` serve a fully

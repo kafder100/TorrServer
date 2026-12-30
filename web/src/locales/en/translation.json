@@ -77,6 +77,8 @@
   "DownloadTorrent": "Download torrent",
   "StopDownload": "Stop download",
   "DeleteFile": "Delete file",
+  "FileInUseTitle": "File is in use",
+  "FileInUseMessage": "This file is currently being played or read. Delete it anyway?",
   "Paused": "Paused",
   "Resume": "Resume",
   "ResumeAll": "Resume all",

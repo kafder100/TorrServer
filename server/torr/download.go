@@ -41,6 +41,7 @@ type DownloadFileStatus struct {
 	Complete   bool   `json:"complete"`
 	Selected   bool   `json:"selected,omitempty"`
 	Paused     bool   `json:"paused,omitempty"`
+	InUse      bool   `json:"in_use,omitempty"`
 }
 
 type DownloadStatus struct {
@@ -924,6 +925,14 @@ func watchedPaths(hashHex string) []string {
 	return paths
 }
 
+// isWatchedPath reports whether any active reader (download-client stream or
+// disk-served download stream) currently holds the file.
+func isWatchedPath(hashHex, path string) bool {
+	watchedFiles.mu.Lock()
+	defer watchedFiles.mu.Unlock()
+	return watchedFiles.counts[watchedFileKey(hashHex, path)] > 0
+}
+
 // watchDownloadFile raises the priority of a file streamed through the download
 // client and tracks concurrent readers of the same file.
 func watchDownloadFile(hashHex string, file *torrent.File) {
@@ -1090,6 +1099,9 @@ func (t *downloadTask) Status() *DownloadStatus {
 		st.Seeds = stats.ConnectedSeeders
 	}
 	st.Files = append([]DownloadFileStatus(nil), t.files...)
+	for i := range st.Files {
+		st.Files[i].InUse = isWatchedPath(t.hash, st.Files[i].Path)
+	}
 	return st
 }
 
@@ -1113,6 +1125,7 @@ func statusFromMeta(meta *DownloadMeta) *DownloadStatus {
 			Complete:   complete,
 			Selected:   f.Selected,
 			Paused:     f.Paused,
+			InUse:      isWatchedPath(meta.Hash, f.Path),
 		})
 		st.Total += f.Length
 		st.Downloaded += dl

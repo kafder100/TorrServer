@@ -19,6 +19,7 @@ import {
 import { externalLink, useExternalMediaBase } from 'utils/MediaBase'
 
 import VideoPlayer from '../../VideoPlayer'
+import FileInUseDialog from '../FileInUseDialog'
 import useDownloadStatus from '../useDownloadStatus'
 import { TableStyle, ShortTableWrapper, ShortTable, DownloadStatusBar } from './style'
 
@@ -39,6 +40,8 @@ const Table = memo(
   ({ playableFileList, viewedFileList, selectedSeason, seasonAmount, hash }) => {
     const { t } = useTranslation()
     const [unsupportedPlayers, setUnsupportedPlayers] = useState({})
+    // file id awaiting in-use delete confirmation
+    const [deleteTarget, setDeleteTarget] = useState(null)
     const { status, start, cancel, stop, removeFile, pause, pauseFile } = useDownloadStatus(hash)
     const fileStatus = new Map((status?.files || []).map(file => [file.id, file]))
     const isDownloading = status?.state === 'queued' || status?.state === 'downloading'
@@ -85,8 +88,9 @@ const Table = memo(
 
     const renderDownloadAction = id => {
       const fileState = fileStatus.get(id)
+      const requestDelete = () => (fileState?.in_use ? setDeleteTarget(id) : removeFile(id))
       const deleteButton = (
-        <IconButton size='small' title={t('DeleteFile')} aria-label={t('DeleteFile')} onClick={() => removeFile(id)}>
+        <IconButton size='small' title={t('DeleteFile')} aria-label={t('DeleteFile')} onClick={requestDelete}>
           <DeleteOutlineIcon />
         </IconButton>
       )
@@ -428,6 +432,15 @@ const Table = memo(
             )
           })}
         </ShortTableWrapper>
+
+        <FileInUseDialog
+          open={deleteTarget !== null}
+          onCancel={() => setDeleteTarget(null)}
+          onConfirm={() => {
+            removeFile(deleteTarget)
+            setDeleteTarget(null)
+          }}
+        />
       </>
     )
   },

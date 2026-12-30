@@ -553,6 +553,10 @@ func ServeDownloadedFile(hashHex string, fileID int, req *http.Request, resp htt
 	if err != nil || st.Size() != fm.Length {
 		return false
 	}
+	// Mark the file in use for the duration of the response so the UI knows it
+	// is being watched and can confirm before deleting it.
+	watchFileRef(hashHex, fm.Path)
+	defer unwatchFileRef(hashHex, fm.Path)
 	setStreamHeaders(resp, req, hashHex, fm.Path, meta.Created)
 	http.ServeContent(resp, req, filepath.Base(full), st.ModTime(), f)
 	return true

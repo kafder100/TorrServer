@@ -18,6 +18,7 @@ import { useTranslation } from 'react-i18next'
 import { streamHost } from 'utils/Hosts'
 import { humanizeSize } from 'utils/Utils'
 
+import FileInUseDialog from '../FileInUseDialog'
 import useDownloadStatus from '../useDownloadStatus'
 import { TreeRow, TreeToolbar, TreeWrapper } from './style'
 
@@ -92,6 +93,8 @@ const AllFiles = memo(({ files, hash }) => {
   const [overrides, setOverrides] = useState({})
   // copy menu: { anchorEl, name, path } of the row it was opened for
   const [menu, setMenu] = useState(null)
+  // file id awaiting in-use delete confirmation
+  const [deleteTarget, setDeleteTarget] = useState(null)
 
   const tree = useMemo(() => buildTree(files || []), [files])
   const defaultOpen = useMemo(() => collectDefaultOpen(tree, true, 0, new Set()), [tree])
@@ -125,8 +128,9 @@ const AllFiles = memo(({ files, hash }) => {
 
   const renderServerDownload = file => {
     const fileState = fileStatus.get(file.id)
+    const requestDelete = () => (fileState?.in_use ? setDeleteTarget(file.id) : removeFile(file.id))
     const deleteButton = (
-      <IconButton size='small' title={t('DeleteFile')} aria-label={t('DeleteFile')} onClick={() => removeFile(file.id)}>
+      <IconButton size='small' title={t('DeleteFile')} aria-label={t('DeleteFile')} onClick={requestDelete}>
         <DeleteOutlineIcon />
       </IconButton>
     )
@@ -334,6 +338,15 @@ const AllFiles = memo(({ files, hash }) => {
           <MenuItem>{t('CopyPath')}</MenuItem>
         </CopyToClipboard>
       </Menu>
+
+      <FileInUseDialog
+        open={deleteTarget !== null}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          removeFile(deleteTarget)
+          setDeleteTarget(null)
+        }}
+      />
     </>
   )
 })
