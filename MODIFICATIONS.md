@@ -30,7 +30,8 @@ Modifications made on 2026-12-30:
   remembered in `torrent.json` (`selected`), and an inactive download with selected
   but incomplete files reports the `paused` state. A single file can be stopped
   (`stop` action) without canceling the rest of the task, or removed (`remove` with
-  an index) which stops it, clears its piece bits, deletes it from disk and drops it
+  an index) which stops it, clears its piece bits, deletes it from disk (retrying
+  transient Windows file locks in the background) and drops it
   from the metadata; removing the last file deletes the download directory.
 - **Download progress log.** The server logs progress once per second in its own
   format: `Download: <hash> <downloaded> / <total> (<percent>%) Speed: ... Peers: ... [ Seeds: ... ]`.

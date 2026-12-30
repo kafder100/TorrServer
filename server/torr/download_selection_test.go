@@ -1,10 +1,13 @@
 package torr
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/anacrolix/torrent/bencode"
 )
@@ -253,5 +256,134 @@ func TestRemoveDownloadFile(t *testing.T) {
 	}
 	if _, err := os.Stat(downloadDirForHash(hash)); !os.IsNotExist(err) {
 		t.Fatalf("download dir still exists: %v", err)
+	}
+}
+
+func TestRemoveDownloadFileWithRetry(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := strings.Repeat("cd", 20)
+
+	writeTestFullFile(t, hash, "Movie/a.bin", 4)
+	if err := removeDownloadFileWithRetry(hash, "Movie/a.bin"); err != nil {
+		t.Fatalf("removeDownloadFileWithRetry: %v", err)
+	}
+	full, err := downloadFilePath(hash, "Movie/a.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(full); !os.IsNotExist(err) {
+		t.Fatalf("file still exists: %v", err)
+	}
+
+	if err := removeDownloadFileWithRetry(hash, "Movie/missing.bin"); err != nil {
+		t.Fatalf("removeDownloadFileWithRetry missing: %v", err)
+	}
+}
+
+func TestRemoveDownloadFileWithRetryTransient(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := strings.Repeat("ce", 20)
+	writeTestFullFile(t, hash, "Movie/a.bin", 4)
+	full, err := downloadFilePath(hash, "Movie/a.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldFn, oldAttempts, oldDelay := downloadRemoveFileFn, downloadRemoveAttempts, downloadRemoveRetryDelay
+	t.Cleanup(func() {
+		downloadRemoveFileFn, downloadRemoveAttempts, downloadRemoveRetryDelay = oldFn, oldAttempts, oldDelay
+	})
+	var calls int32
+	downloadRemoveFileFn = func(path string) error {
+		if atomic.AddInt32(&calls, 1) < 3 {
+			return errors.New("sharing violation")
+		}
+		return os.Remove(path)
+	}
+	downloadRemoveAttempts = 4
+	downloadRemoveRetryDelay = time.Millisecond
+
+	if err := removeDownloadFileWithRetry(hash, "Movie/a.bin"); err != nil {
+		t.Fatalf("removeDownloadFileWithRetry: %v", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 3 {
+		t.Fatalf("remove calls = %d, want 3", got)
+	}
+	if _, err := os.Stat(full); !os.IsNotExist(err) {
+		t.Fatalf("file still exists: %v", err)
+	}
+}
+
+func TestRemoveDownloadFileWithRetryBackground(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := strings.Repeat("cf", 20)
+	writeTestFullFile(t, hash, "Movie/a.bin", 4)
+	full, err := downloadFilePath(hash, "Movie/a.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldFn := downloadRemoveFileFn
+	oldAttempts, oldDelay := downloadRemoveAttempts, downloadRemoveRetryDelay
+	oldInterval, oldTimeout := downloadRemoveBgInterval, downloadRemoveBgTimeout
+	t.Cleanup(func() {
+		waitDownloadRemoveIdle(t)
+		downloadRemoveFileFn = oldFn
+		downloadRemoveAttempts, downloadRemoveRetryDelay = oldAttempts, oldDelay
+		downloadRemoveBgInterval, downloadRemoveBgTimeout = oldInterval, oldTimeout
+	})
+	var allowRemove int32
+	downloadRemoveFileFn = func(path string) error {
+		if atomic.LoadInt32(&allowRemove) == 0 {
+			return errors.New("sharing violation")
+		}
+		return os.Remove(path)
+	}
+	downloadRemoveAttempts = 2
+	downloadRemoveRetryDelay = time.Millisecond
+	downloadRemoveBgInterval = 5 * time.Millisecond
+	downloadRemoveBgTimeout = 2 * time.Second
+
+	if err := removeDownloadFileWithRetry(hash, "Movie/a.bin"); err == nil {
+		t.Fatal("expected persistent failure before background retry")
+	}
+	if err := removeDownloadFileWithRetry(hash, "Movie/a.bin"); err == nil {
+		t.Fatal("expected persistent failure before background retry")
+	}
+	downloadRemovePending.Lock()
+	pending := len(downloadRemovePending.m)
+	downloadRemovePending.Unlock()
+	if pending > 1 {
+		t.Fatalf("pending retry entries = %d, want at most 1", pending)
+	}
+	atomic.StoreInt32(&allowRemove, 1)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(full); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background retry did not remove the file")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	waitDownloadRemoveIdle(t)
+}
+
+// waitDownloadRemoveIdle waits until scheduled background removals finish so
+// tests do not restore package vars while a retry goroutine still uses them.
+func waitDownloadRemoveIdle(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		downloadRemovePending.Lock()
+		pending := len(downloadRemovePending.m)
+		downloadRemovePending.Unlock()
+		if pending == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background remove retry did not stop")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

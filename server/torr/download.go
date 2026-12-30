@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -1331,19 +1332,116 @@ func RemoveDownloadFile(hashHex string, index int) (*DownloadStatus, error) {
 			tor.Piece(p).UpdateCompletion()
 		}
 	}
-	if full, err := downloadFilePath(hashHex, relPath); err == nil {
-		if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
-			log.TLogln("Download remove file error:", hashHex, err)
-		}
-	}
 	if len(meta.Files) == 0 {
-		_ = os.RemoveAll(downloadDirForHash(hashHex))
+		// RemoveAll also deletes this file's bytes; a locked directory is
+		// retried in the background.
+		removeDownloadDirWithRetry(hashHex)
 		return nil, nil
 	}
+	removeDownloadFileWithRetry(hashHex, relPath)
 	if st, ok := GetDownloadStatus(hashHex); ok {
 		return st, nil
 	}
 	return statusFromMeta(meta), nil
+}
+
+// Retry timing for physical removal. Package vars so tests can shrink them
+// instead of waiting on real sleeps or filesystem locks.
+var (
+	downloadRemoveAttempts   = 5
+	downloadRemoveRetryDelay = 200 * time.Millisecond
+	downloadRemoveBgInterval = 2 * time.Second
+	downloadRemoveBgTimeout  = 2 * time.Minute
+	downloadRemoveFileFn     = os.Remove
+	downloadRemoveAllFn      = os.RemoveAll
+)
+
+// downloadRemovePending dedups background removal retries by hash and path so
+// repeated failures do not stack goroutines.
+var downloadRemovePending = struct {
+	sync.Mutex
+	m map[string]bool
+}{m: make(map[string]bool)}
+
+// removeDownloadFileWithRetry deletes one file's bytes from disk after its
+// storage handle was closed. A transient Windows sharing violation is retried
+// briefly, then in the background, so the file cannot become an orphan that
+// metadata and UI no longer know about.
+func removeDownloadFileWithRetry(hashHex, relPath string) error {
+	full, err := downloadFilePath(hashHex, relPath)
+	if err != nil {
+		log.TLogln("Download remove file path error:", hashHex, relPath, err)
+		return err
+	}
+	return removeDownloadPathWithRetry(hashHex, full, downloadRemoveFileFn, "file")
+}
+
+// removeDownloadDirWithRetry deletes a download directory after its last file
+// was removed, with the same retries as single file removal.
+func removeDownloadDirWithRetry(hashHex string) error {
+	return removeDownloadPathWithRetry(hashHex, downloadDirForHash(hashHex), downloadRemoveAllFn, "dir")
+}
+
+func removeDownloadPathWithRetry(hashHex, target string, remove func(string) error, kind string) error {
+	attempts := downloadRemoveAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	err := removePathWithRetry(target, remove, attempts, downloadRemoveRetryDelay)
+	if err == nil {
+		return nil
+	}
+	log.TLogln("Download remove "+kind+" error:", hashHex, target, err)
+	scheduleDownloadRemoveRetry(hashHex, target, remove, kind)
+	return err
+}
+
+func removePathWithRetry(target string, remove func(string) error, attempts int, delay time.Duration) error {
+	var err error
+	for i := 0; i < attempts; i++ {
+		if i > 0 && delay > 0 {
+			time.Sleep(delay)
+		}
+		err = remove(target)
+		if err == nil || os.IsNotExist(err) {
+			return nil
+		}
+	}
+	return err
+}
+
+func scheduleDownloadRemoveRetry(hashHex, target string, remove func(string) error, kind string) {
+	interval := downloadRemoveBgInterval
+	timeout := downloadRemoveBgTimeout
+	if interval <= 0 || timeout <= 0 {
+		return
+	}
+	key := hashHex + "\x00" + filepath.Clean(target)
+	downloadRemovePending.Lock()
+	if downloadRemovePending.m[key] {
+		downloadRemovePending.Unlock()
+		return
+	}
+	downloadRemovePending.m[key] = true
+	downloadRemovePending.Unlock()
+	go func() {
+		defer func() {
+			downloadRemovePending.Lock()
+			delete(downloadRemovePending.m, key)
+			downloadRemovePending.Unlock()
+		}()
+		deadline := time.Now().Add(timeout)
+		for {
+			if err := remove(target); err == nil || os.IsNotExist(err) {
+				return
+			}
+			if !time.Now().Before(deadline) {
+				log.TLogln("Download remove "+kind+" retry gave up:", hashHex, target)
+				return
+			}
+			time.Sleep(interval)
+		}
+	}()
 }
 
 // RemoveDownload cancels an active download and deletes its files from disk.
