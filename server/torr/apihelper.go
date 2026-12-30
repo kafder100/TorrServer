@@ -364,6 +364,10 @@ func WriteStatus(w io.Writer) {
 }
 
 func Preload(torr *Torrent, index int) {
+	if IsFileDownloaded(torr.Hash().HexString(), index) {
+		log.TLogln("Preload skipped, file already downloaded:", torr.Hash().HexString(), index)
+		return
+	}
 	cache := float32(sets.BTsets.CacheSize)
 	preload := float32(sets.BTsets.PreloadCache)
 	size := int64((cache / 100.0) * preload)

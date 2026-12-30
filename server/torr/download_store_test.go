@@ -161,6 +161,49 @@ func TestMergeDownloadFiles(t *testing.T) {
 	}
 }
 
+func TestIsFileDownloaded(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := strings.Repeat("ab", 20)
+	meta := &DownloadMeta{
+		Hash:    hash,
+		Name:    "Movie",
+		Created: 123,
+		Files: []DownloadFileMeta{
+			{Id: 1, Path: "Movie/file.mkv", Length: 10},
+			{Id: 2, Path: "Movie/other.mkv", Length: 20},
+		},
+	}
+	if err := saveDownloadMeta(meta); err != nil {
+		t.Fatalf("saveDownloadMeta: %v", err)
+	}
+	full, err := downloadFilePath(hash, "Movie/file.mkv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte("0123456789"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !IsFileDownloaded(hash, 1) {
+		t.Fatal("IsFileDownloaded = false for a complete file")
+	}
+	if IsFileDownloaded(hash, 2) {
+		t.Fatal("IsFileDownloaded = true for a missing file")
+	}
+	if IsFileDownloaded(strings.Repeat("cd", 20), 1) {
+		t.Fatal("IsFileDownloaded = true for an unknown hash")
+	}
+
+	if err := os.WriteFile(full, []byte("0123"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if IsFileDownloaded(hash, 1) {
+		t.Fatal("IsFileDownloaded = true for an incomplete file")
+	}
+}
+
 func TestServeDownloadedFileRange(t *testing.T) {
 	setupDownloadTestDir(t)
 	hash := strings.Repeat("ab", 20)

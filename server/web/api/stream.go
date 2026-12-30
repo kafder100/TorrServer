@@ -144,6 +144,14 @@ func stream(c *gin.Context) {
 		}
 	}
 
+	if preload {
+		idx, _ := strconv.Atoi(indexStr)
+		if torr.IsFileDownloaded(spec.InfoHash.HexString(), idx) && !stat && !m3u && !play {
+			c.Status(http.StatusOK)
+			return
+		}
+	}
+
 	tor := torr.GetTorrent(spec.InfoHash.HexString())
 	if tor != nil {
 		title = tor.Title
@@ -268,6 +276,14 @@ func streamNoAuth(c *gin.Context) {
 	if play {
 		idx, _ := strconv.Atoi(indexStr)
 		if torr.ServeDownloadedFile(spec.InfoHash.HexString(), idx, c.Request, c.Writer) {
+			return
+		}
+	}
+
+	if preload {
+		idx, _ := strconv.Atoi(indexStr)
+		if torr.IsFileDownloaded(spec.InfoHash.HexString(), idx) && !m3u && !play {
+			c.Status(http.StatusOK)
 			return
 		}
 	}

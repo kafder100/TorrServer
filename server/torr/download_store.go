@@ -151,6 +151,36 @@ func downloadedFileState(hashHex, relPath string, length int64) (int64, bool) {
 	return 0, false
 }
 
+// IsFileDownloaded reports whether the file is fully present on disk from a
+// previous or active download.
+func IsFileDownloaded(hashHex string, fileID int) bool {
+	hash, ok := hashFromHex(hashHex)
+	if !ok {
+		return false
+	}
+	hashHex = hash.HexString()
+	meta, err := LoadDownloadMeta(hashHex)
+	if err != nil || meta == nil {
+		return false
+	}
+	var fm *DownloadFileMeta
+	if fileID <= 0 && len(meta.Files) == 1 {
+		fm = &meta.Files[0]
+	} else {
+		for i := range meta.Files {
+			if meta.Files[i].Id == fileID {
+				fm = &meta.Files[i]
+				break
+			}
+		}
+	}
+	if fm == nil {
+		return false
+	}
+	_, complete := downloadedFileState(hashHex, fm.Path, fm.Length)
+	return complete
+}
+
 // ServeDownloadedFile serves a fully downloaded file from disk with HTTP Range
 // support. It returns false when the file is not completely downloaded, so the
 // caller can fall back to streaming from the torrent.

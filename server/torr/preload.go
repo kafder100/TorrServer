@@ -18,6 +18,10 @@ import (
 )
 
 func (t *Torrent) Preload(index int, size int64) {
+	if IsFileDownloaded(t.Hash().HexString(), index) {
+		log.TLogln("Preload skipped, file already downloaded:", t.Hash().HexString(), index)
+		return
+	}
 	if size <= 0 {
 		return
 	}
