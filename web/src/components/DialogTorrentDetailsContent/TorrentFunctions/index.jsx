@@ -81,6 +81,14 @@ const TorrentFunctions = memo(({ hash, viewedFileList, playableFileList, name, t
           </Button>
         </DownloadStatusRow>
       )}
+      {status?.state === 'paused' && (
+        <DownloadStatusRow>
+          <span className='download-status-text'>{t('Paused')}</span>
+          <Button onClick={() => start(0)} variant='contained' color='primary' size='large'>
+            {t('ResumeAll')}
+          </Button>
+        </DownloadStatusRow>
+      )}
       <SmallLabel mb={10}>{t('Info')}</SmallLabel>
       <MainSectionButtonGroup>
         {(isOnlyOnePlayableFile || !viewedFileList?.length) && (

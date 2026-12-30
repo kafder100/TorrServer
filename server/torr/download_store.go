@@ -19,9 +19,10 @@ import (
 
 // DownloadFileMeta describes one file of a torrent saved by the download manager.
 type DownloadFileMeta struct {
-	Id     int    `json:"id"`
-	Path   string `json:"path"`
-	Length int64  `json:"length"`
+	Id       int    `json:"id"`
+	Path     string `json:"path"`
+	Length   int64  `json:"length"`
+	Selected bool   `json:"selected,omitempty"`
 }
 
 // DownloadMeta is stored next to the downloaded files as torrent.json. It keeps
@@ -60,6 +61,63 @@ func mergeDownloadFiles(existing, added []DownloadFileMeta) []DownloadFileMeta {
 		add(f)
 	}
 	return merged
+}
+
+// downloadMetaFile returns the metadata entry for a file id, or nil.
+func downloadMetaFile(meta *DownloadMeta, index int) *DownloadFileMeta {
+	if meta == nil {
+		return nil
+	}
+	for i := range meta.Files {
+		if meta.Files[i].Id == index {
+			return &meta.Files[i]
+		}
+	}
+	return nil
+}
+
+// clearPiecesForFileOnDisk clears the completion bits of every piece that
+// overlaps the file in pieces.bin. It is used when a file is removed while no
+// download storage is open for the torrent.
+func clearPiecesForFileOnDisk(hashHex, relPath string) []int {
+	info, files, ok := loadDownloadInfo(hashHex)
+	if !ok || info == nil || info.PieceLength <= 0 {
+		return nil
+	}
+	fi, ok := files[filepath.ToSlash(relPath)]
+	if !ok || fi.length <= 0 {
+		return nil
+	}
+	bitsPath := filepath.Join(downloadDirForHash(hashHex), "pieces.bin")
+	bits, err := os.ReadFile(bitsPath)
+	if err != nil || len(bits) != (info.NumPieces()+7)/8 {
+		return nil
+	}
+	p0 := int(fi.offset / info.PieceLength)
+	p1 := int((fi.offset + fi.length - 1) / info.PieceLength)
+	var cleared []int
+	for p := p0; p <= p1; p++ {
+		if p/8 >= len(bits) {
+			break
+		}
+		mask := byte(1 << uint(p%8))
+		if bits[p/8]&mask == 0 {
+			continue
+		}
+		bits[p/8] &^= mask
+		cleared = append(cleared, p)
+	}
+	if len(cleared) == 0 {
+		return nil
+	}
+	tmp := bitsPath + ".tmp"
+	if err := os.WriteFile(tmp, bits, 0o644); err != nil {
+		return nil
+	}
+	if err := os.Rename(tmp, bitsPath); err != nil {
+		return nil
+	}
+	return cleared
 }
 
 func downloadDirForHash(hashHex string) string {

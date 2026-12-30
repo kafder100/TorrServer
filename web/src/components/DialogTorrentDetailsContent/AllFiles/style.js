@@ -81,17 +81,21 @@ export const TreeRow = styled.div`
   .tree-actions {
     flex: none;
     display: flex;
-    width: 102px;
+    width: 136px;
     margin-left: 4px;
   }
 
   .tree-action {
     flex: none;
-    width: 34px;
+    min-width: 34px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
 
   .tree-download-done,
-  .tree-download-progress {
+  .tree-download-progress,
+  .tree-download-paused {
     display: inline-flex;
     align-items: center;
     justify-content: center;

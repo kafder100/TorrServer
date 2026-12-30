@@ -29,6 +29,7 @@ const (
 	DownloadError       DownloadState = "error"
 	DownloadCanceled    DownloadState = "canceled"
 	DownloadPartial     DownloadState = "partial"
+	DownloadPaused      DownloadState = "paused"
 )
 
 type DownloadFileStatus struct {
@@ -37,6 +38,7 @@ type DownloadFileStatus struct {
 	Length     int64  `json:"length"`
 	Downloaded int64  `json:"downloaded"`
 	Complete   bool   `json:"complete"`
+	Selected   bool   `json:"selected,omitempty"`
 }
 
 type DownloadStatus struct {
@@ -239,15 +241,6 @@ func StartDownload(hashHex string, index int) (*DownloadStatus, error) {
 				meta.Created = existing.Created
 			}
 		}
-		// Resume any previously started but incomplete file so the task can
-		// finish with every file in the merged metadata complete.
-		if targetIDs != nil {
-			for _, f := range existingFiles {
-				if _, complete := downloadedFileState(hashHex, f.Path, f.Length); !complete {
-					targetIDs[f.Id] = true
-				}
-			}
-		}
 		var newFiles []DownloadFileMeta
 		for _, f := range allFiles {
 			if targetIDs != nil && !targetIDs[f.Id] {
@@ -256,6 +249,11 @@ func StartDownload(hashHex string, index int) (*DownloadStatus, error) {
 			newFiles = append(newFiles, f)
 		}
 		meta.Files = mergeDownloadFiles(existingFiles, newFiles)
+		for i := range meta.Files {
+			if targetIDs == nil || targetIDs[meta.Files[i].Id] {
+				meta.Files[i].Selected = true
+			}
+		}
 
 		ctx, cancel := context.WithCancel(context.Background())
 		task = &downloadTask{
@@ -279,9 +277,12 @@ func StartDownload(hashHex string, index int) (*DownloadStatus, error) {
 				Length:     f.Length,
 				Downloaded: dl,
 				Complete:   complete,
+				Selected:   f.Selected,
 			})
-			task.total += f.Length
-			task.downloaded += dl
+			if targetIDs == nil || targetIDs[f.Id] {
+				task.total += f.Length
+				task.downloaded += dl
+			}
 		}
 
 		downloads.mu.Lock()
@@ -411,7 +412,8 @@ func (t *downloadTask) run() {
 		}
 
 		t.mu.Lock()
-		allComplete := len(t.files) > 0
+		allComplete := true
+		hasTarget := false
 		for i := range t.files {
 			fs := &t.files[i]
 			isTarget := t.fileIDs == nil || t.fileIDs[fs.Id]
@@ -429,14 +431,20 @@ func (t *downloadTask) run() {
 				// trust the file on disk.
 				done, complete = downloadedFileState(t.hash, fs.Path, fs.Length)
 			}
-			if done != fs.Downloaded {
-				t.downloaded += done - fs.Downloaded
-				fs.Downloaded = done
+			if isTarget {
+				hasTarget = true
+				if done != fs.Downloaded {
+					t.downloaded += done - fs.Downloaded
+				}
+				if !complete {
+					allComplete = false
+				}
 			}
+			fs.Downloaded = done
 			fs.Complete = complete
-			if !complete {
-				allComplete = false
-			}
+		}
+		if !hasTarget {
+			allComplete = true
 		}
 		if allComplete {
 			t.state = DownloadDone
@@ -489,12 +497,33 @@ func (t *downloadTask) addTarget(index int) (bool, error) {
 
 	var added []DownloadFileMeta
 	var downloadFile *DownloadFileMeta
+	metaChanged := false
 	if index <= 0 {
+		if t.fileIDs != nil {
+			for i := range t.files {
+				if !t.fileIDs[t.files[i].Id] {
+					t.total += t.files[i].Length
+					t.downloaded += t.files[i].Downloaded
+				}
+			}
+		}
 		t.fileIDs = nil
 		for _, f := range t.allFiles {
 			if !t.hasFileLocked(f.Id) {
 				t.addFileLocked(f)
 				added = append(added, f)
+			}
+		}
+		for i := range t.files {
+			if !t.files[i].Selected {
+				t.files[i].Selected = true
+				metaChanged = true
+			}
+		}
+		for i := range t.meta.Files {
+			if !t.meta.Files[i].Selected {
+				t.meta.Files[i].Selected = true
+				metaChanged = true
 			}
 		}
 	} else {
@@ -509,17 +538,34 @@ func (t *downloadTask) addTarget(index int) (bool, error) {
 			t.mu.Unlock()
 			return false, fmt.Errorf("file with id %v not found", index)
 		}
-		alreadyTarget := t.fileIDs == nil || t.fileIDs[index]
-		if alreadyTarget && t.hasFileLocked(index) {
-			t.mu.Unlock()
-			return true, nil
+		wasTarget := t.fileIDs == nil || t.fileIDs[index]
+		if t.fileIDs != nil {
+			t.fileIDs[index] = true
 		}
 		if !t.hasFileLocked(index) {
 			t.addFileLocked(*target)
 			added = append(added, *target)
-		}
-		if t.fileIDs != nil {
-			t.fileIDs[index] = true
+		} else {
+			for i := range t.files {
+				if t.files[i].Id != index {
+					continue
+				}
+				if !t.files[i].Selected {
+					t.files[i].Selected = true
+					metaChanged = true
+				}
+				if !wasTarget {
+					t.total += t.files[i].Length
+					t.downloaded += t.files[i].Downloaded
+				}
+				break
+			}
+			for i := range t.meta.Files {
+				if t.meta.Files[i].Id == index && !t.meta.Files[i].Selected {
+					t.meta.Files[i].Selected = true
+					metaChanged = true
+				}
+			}
 		}
 		downloadFile = target
 	}
@@ -543,7 +589,7 @@ func (t *downloadTask) addTarget(index int) (bool, error) {
 	for _, f := range added {
 		log.TLogln("Download add:", t.hash, "file", f.Id, f.Path)
 	}
-	if len(added) > 0 {
+	if metaChanged || len(added) > 0 {
 		if err := saveDownloadMeta(metaSnap); err != nil {
 			log.TLogln("Download meta save error:", t.hash, err)
 		}
@@ -565,12 +611,14 @@ func (t *downloadTask) addFileLocked(f DownloadFileMeta) {
 		return
 	}
 	dl, complete := downloadedFileState(t.hash, f.Path, f.Length)
+	f.Selected = true
 	t.files = append(t.files, DownloadFileStatus{
 		Id:         f.Id,
 		Path:       f.Path,
 		Length:     f.Length,
 		Downloaded: dl,
 		Complete:   complete,
+		Selected:   true,
 	})
 	t.meta.Files = append(t.meta.Files, f)
 	t.total += f.Length
@@ -773,6 +821,17 @@ func forceDropDownloadTorrent(hashHex string) {
 	if tor != nil {
 		tor.Drop()
 	}
+}
+
+// downloadTorrentForHash returns the download client's torrent for the hash,
+// preferring the one owned by an active task.
+func downloadTorrentForHash(hashHex string) *torrent.Torrent {
+	dlStreams.mu.Lock()
+	defer dlStreams.mu.Unlock()
+	if tor := dlStreams.owned[hashHex]; tor != nil {
+		return tor
+	}
+	return dlStreams.pending[hashHex]
 }
 
 var watchedFiles = struct {
@@ -1001,6 +1060,7 @@ func statusFromMeta(meta *DownloadMeta) *DownloadStatus {
 		Started: meta.Created,
 	}
 	allComplete := len(meta.Files) > 0
+	hasSelectedIncomplete := false
 	for _, f := range meta.Files {
 		dl, complete := downloadedFileState(meta.Hash, f.Path, f.Length)
 		st.Files = append(st.Files, DownloadFileStatus{
@@ -1009,15 +1069,21 @@ func statusFromMeta(meta *DownloadMeta) *DownloadStatus {
 			Length:     f.Length,
 			Downloaded: dl,
 			Complete:   complete,
+			Selected:   f.Selected,
 		})
 		st.Total += f.Length
 		st.Downloaded += dl
 		if !complete {
 			allComplete = false
+			if f.Selected {
+				hasSelectedIncomplete = true
+			}
 		}
 	}
 	if allComplete {
 		st.State = DownloadDone
+	} else if hasSelectedIncomplete {
+		st.State = DownloadPaused
 	} else {
 		st.State = DownloadPartial
 	}
@@ -1088,6 +1154,179 @@ func CancelDownload(hashHex string) bool {
 	}
 	task.cancel()
 	return true
+}
+
+// StopDownloadFile stops downloading one file of an active task without
+// canceling the others. The partial file and its pieces stay on disk.
+func StopDownloadFile(hashHex string, index int) (*DownloadStatus, error) {
+	hash, ok := hashFromHex(hashHex)
+	if !ok {
+		return nil, fmt.Errorf("invalid hash %q", hashHex)
+	}
+	hashHex = hash.HexString()
+	downloads.mu.Lock()
+	task := downloads.tasks[hashHex]
+	downloads.mu.Unlock()
+	if task == nil {
+		return nil, errors.New("download not found")
+	}
+
+	task.mu.Lock()
+	wasTarget := task.fileIDs == nil || task.fileIDs[index]
+	if task.fileIDs == nil {
+		ids := make(map[int]bool, len(task.files))
+		for i := range task.files {
+			if task.files[i].Id != index {
+				ids[task.files[i].Id] = true
+			}
+		}
+		task.fileIDs = ids
+	} else {
+		delete(task.fileIDs, index)
+	}
+	var path string
+	for i := range task.files {
+		if task.files[i].Id == index {
+			task.files[i].Selected = false
+			path = task.files[i].Path
+			if wasTarget {
+				task.total -= task.files[i].Length
+				task.downloaded -= task.files[i].Downloaded
+			}
+			break
+		}
+	}
+	for i := range task.meta.Files {
+		if task.meta.Files[i].Id == index {
+			task.meta.Files[i].Selected = false
+			if path == "" {
+				path = task.meta.Files[i].Path
+			}
+			break
+		}
+	}
+	tor := task.dlTorrent
+	metaSnap := task.metaSnapshotLocked()
+	task.mu.Unlock()
+
+	if err := saveDownloadMeta(metaSnap); err != nil {
+		log.TLogln("Download meta save error:", task.hash, err)
+	}
+	if tor != nil && path != "" {
+		for _, f := range tor.Files() {
+			if f.Path() == path {
+				f.SetPriority(torrent.PiecePriorityNone)
+				break
+			}
+		}
+	}
+	return task.Status(), nil
+}
+
+// RemoveDownloadFile removes one file from a download: it stops the file if it
+// is active, clears its piece bits, deletes it from disk and drops it from the
+// metadata. When the last file is removed the whole download directory is
+// deleted and the returned status is nil.
+func RemoveDownloadFile(hashHex string, index int) (*DownloadStatus, error) {
+	hash, ok := hashFromHex(hashHex)
+	if !ok {
+		return nil, fmt.Errorf("invalid hash %q", hashHex)
+	}
+	hashHex = hash.HexString()
+	meta, err := LoadDownloadMeta(hashHex)
+	if err != nil || meta == nil {
+		return nil, errors.New("download not found")
+	}
+	fm := downloadMetaFile(meta, index)
+	if fm == nil {
+		return nil, fmt.Errorf("file with id %v not found", index)
+	}
+	relPath := fm.Path
+
+	downloads.mu.Lock()
+	task := downloads.tasks[hashHex]
+	downloads.mu.Unlock()
+	if task != nil {
+		task.mu.Lock()
+		wasTarget := task.fileIDs == nil || task.fileIDs[index]
+		if task.fileIDs == nil {
+			ids := make(map[int]bool, len(task.files))
+			for i := range task.files {
+				if task.files[i].Id != index {
+					ids[task.files[i].Id] = true
+				}
+			}
+			task.fileIDs = ids
+		} else {
+			delete(task.fileIDs, index)
+		}
+		files := task.files[:0]
+		for _, f := range task.files {
+			if f.Id == index {
+				if wasTarget {
+					task.total -= f.Length
+					task.downloaded -= f.Downloaded
+				}
+				continue
+			}
+			files = append(files, f)
+		}
+		task.files = files
+		metaFiles := task.meta.Files[:0]
+		for _, f := range task.meta.Files {
+			if f.Id != index {
+				metaFiles = append(metaFiles, f)
+			}
+		}
+		task.meta.Files = metaFiles
+		tor := task.dlTorrent
+		metaSnap := task.metaSnapshotLocked()
+		task.mu.Unlock()
+
+		if err := saveDownloadMeta(metaSnap); err != nil {
+			log.TLogln("Download meta save error:", task.hash, err)
+		}
+		if tor != nil {
+			for _, f := range tor.Files() {
+				if f.Path() == relPath {
+					f.SetPriority(torrent.PiecePriorityNone)
+					break
+				}
+			}
+		}
+		meta = metaSnap
+	} else {
+		metaFiles := meta.Files[:0]
+		for _, f := range meta.Files {
+			if f.Id != index {
+				metaFiles = append(metaFiles, f)
+			}
+		}
+		meta.Files = metaFiles
+		if err := saveDownloadMeta(meta); err != nil {
+			return nil, err
+		}
+	}
+
+	cleared := clearDownloadFilePieces(hashHex, relPath)
+	if tor := downloadTorrentForHash(hashHex); tor != nil {
+		for _, p := range cleared {
+			tor.Piece(p).UpdateCompletion()
+		}
+	}
+	if full, err := downloadFilePath(hashHex, relPath); err == nil {
+		if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+			log.TLogln("Download remove file error:", hashHex, err)
+		}
+	}
+	if len(meta.Files) == 0 {
+		_ = os.RemoveAll(downloadDirForHash(hashHex))
+		return nil, nil
+	}
+	if st, ok := GetDownloadStatus(hashHex); ok {
+		return st, nil
+	}
+	return statusFromMeta(meta), nil
 }
 
 // RemoveDownload cancels an active download and deletes its files from disk.

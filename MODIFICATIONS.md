@@ -24,6 +24,13 @@ Modifications made on 2026-12-30:
 - **Parallel downloads.** Selecting several files (for example episodes 1 and 10)
   adds them to the active download task; their pieces are downloaded concurrently at
   full speed. Metadata is merged so previously downloaded files stay available.
+- **Selective downloads and per-file stop/delete.** Starting a single file downloads
+  only that file; starting with index 0 downloads all files. The selected files are
+  remembered in `torrent.json` (`selected`), and an inactive download with selected
+  but incomplete files reports the `paused` state. A single file can be stopped
+  (`stop` action) without canceling the rest of the task, or removed (`remove` with
+  an index) which stops it, clears its piece bits, deletes it from disk and drops it
+  from the metadata; removing the last file deletes the download directory.
 - **Download progress log.** The server logs progress once per second in its own
   format: `Download: <hash> <downloaded> / <total> (<percent>%) Speed: ... Peers: ... [ Seeds: ... ]`.
 - **Serving downloaded files.** `/play/:hash/:id` and `/stream?...&play` serve a fully

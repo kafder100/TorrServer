@@ -2,8 +2,12 @@ import { streamHost } from 'utils/Hosts'
 import isEqual from 'lodash/isEqual'
 import { humanizeSize, detectStandaloneApp, isMacOS, isAppleDevice } from 'utils/Utils'
 import ptt from 'parse-torrent-title'
-import { Button, CircularProgress } from '@material-ui/core'
+import { Button, CircularProgress, IconButton } from '@material-ui/core'
 import CheckCircleOutlineIcon from '@material-ui/icons/CheckCircleOutline'
+import DeleteOutlineIcon from '@material-ui/icons/DeleteOutline'
+import PauseCircleOutlineIcon from '@material-ui/icons/PauseCircleOutline'
+import PlayArrowIcon from '@material-ui/icons/PlayArrow'
+import StopIcon from '@material-ui/icons/Stop'
 import CopyToClipboard from 'react-copy-to-clipboard'
 import { useTranslation } from 'react-i18next'
 import {
@@ -35,7 +39,7 @@ const Table = memo(
   ({ playableFileList, viewedFileList, selectedSeason, seasonAmount, hash }) => {
     const { t } = useTranslation()
     const [unsupportedPlayers, setUnsupportedPlayers] = useState({})
-    const { status, start, cancel } = useDownloadStatus(hash)
+    const { status, start, cancel, stop, removeFile } = useDownloadStatus(hash)
     const fileStatus = new Map((status?.files || []).map(file => [file.id, file]))
     const isDownloading = status?.state === 'queued' || status?.state === 'downloading'
     const downloadPercent = status?.total > 0 ? Math.min(100, Math.round((status.downloaded / status.total) * 100)) : 0
@@ -81,24 +85,60 @@ const Table = memo(
 
     const renderDownloadAction = id => {
       const fileState = fileStatus.get(id)
+      const deleteButton = (
+        <IconButton size='small' title={t('DeleteFile')} aria-label={t('DeleteFile')} onClick={() => removeFile(id)}>
+          <DeleteOutlineIcon />
+        </IconButton>
+      )
       if (fileState?.complete) {
         return (
-          <span title={t('Downloaded')} style={{ display: 'inline-flex', alignItems: 'center' }}>
-            <CheckCircleOutlineIcon style={{ color: '#4caf50' }} />
-          </span>
+          <>
+            <span title={t('Downloaded')} style={{ display: 'inline-flex', alignItems: 'center' }}>
+              <CheckCircleOutlineIcon style={{ color: '#4caf50' }} />
+            </span>
+            {deleteButton}
+          </>
         )
       }
-      if (fileState && isDownloading) {
+      if (fileState && isDownloading && fileState.selected) {
         const percent =
           fileState.length > 0 ? Math.min(100, Math.round((fileState.downloaded / fileState.length) * 100)) : 0
         return (
-          <span
-            title={`${t('Downloading')}: ${percent}%`}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-          >
-            <CircularProgress size={18} variant='determinate' value={percent} />
-            <span>{percent}%</span>
-          </span>
+          <>
+            <span
+              title={`${t('Downloading')}: ${percent}%`}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+            >
+              <CircularProgress size={18} variant='determinate' value={percent} />
+              <span>{percent}%</span>
+            </span>
+            <IconButton size='small' title={t('StopDownload')} aria-label={t('StopDownload')} onClick={() => stop(id)}>
+              <StopIcon />
+            </IconButton>
+          </>
+        )
+      }
+      if (fileState && !fileState.complete && fileState.selected && !isDownloading) {
+        return (
+          <>
+            <span title={t('Paused')} style={{ display: 'inline-flex', alignItems: 'center' }}>
+              <PauseCircleOutlineIcon />
+            </span>
+            <IconButton size='small' title={t('Resume')} aria-label={t('Resume')} onClick={() => start(id)}>
+              <PlayArrowIcon />
+            </IconButton>
+            {deleteButton}
+          </>
+        )
+      }
+      if (fileState && !fileState.complete && !fileState.selected) {
+        return (
+          <>
+            <Button onClick={() => start(id)} variant='outlined' color='primary' size='small'>
+              {t('DownloadToServer')}
+            </Button>
+            {deleteButton}
+          </>
         )
       }
       return (
@@ -112,7 +152,7 @@ const Table = memo(
       'No playable files in this torrent'
     ) : (
       <>
-        {(isDownloading || status?.state === 'done' || status?.state === 'error') && (
+        {(isDownloading || status?.state === 'done' || status?.state === 'paused' || status?.state === 'error') && (
           <DownloadStatusBar>
             {isDownloading ? (
               <>
@@ -125,6 +165,13 @@ const Table = memo(
               </>
             ) : status?.state === 'done' ? (
               <span className='download-status-text'>{t('Downloaded')}</span>
+            ) : status?.state === 'paused' ? (
+              <>
+                <span className='download-status-text'>{t('Paused')}</span>
+                <Button onClick={() => start(0)} variant='outlined' color='primary' size='small'>
+                  {t('ResumeAll')}
+                </Button>
+              </>
             ) : (
               <span className='download-status-text'>{t('DownloadError')}</span>
             )}

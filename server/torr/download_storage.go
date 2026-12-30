@@ -19,26 +19,42 @@ import (
 type downloadStorage struct{}
 
 func (downloadStorage) OpenTorrent(info *metainfo.Info, infoHash metainfo.Hash) (storage.TorrentImpl, error) {
-	return newDownloadTorrentImpl(info, infoHash.HexString())
+	impl, err := newDownloadTorrentImpl(info, infoHash.HexString())
+	if err != nil {
+		return nil, err
+	}
+	downloadStorages.mu.Lock()
+	downloadStorages.m[infoHash.HexString()] = impl
+	downloadStorages.mu.Unlock()
+	return impl, nil
 }
 
 func (downloadStorage) Close() error { return nil }
 
+// downloadStorages maps a torrent hash to its open direct-to-disk storage so
+// file removal can close the file handle and clear piece bits in memory.
+var downloadStorages = struct {
+	mu sync.Mutex
+	m  map[string]*downloadTorrentImpl
+}{m: make(map[string]*downloadTorrentImpl)}
+
 type downloadStorageFile struct {
-	rel    string
-	full   string
-	offset int64
-	length int64
+	rel     string
+	full    string
+	offset  int64
+	length  int64
+	deleted bool
 }
 
 type downloadTorrentImpl struct {
-	mu        sync.Mutex
-	hash      string
-	files     []downloadStorageFile
-	open      map[string]*os.File
-	pieces    []byte
-	dirty     bool
-	lastFlush time.Time
+	mu          sync.Mutex
+	hash        string
+	pieceLength int64
+	files       []downloadStorageFile
+	open        map[string]*os.File
+	pieces      []byte
+	dirty       bool
+	lastFlush   time.Time
 }
 
 func newDownloadTorrentImpl(info *metainfo.Info, hash string) (*downloadTorrentImpl, error) {
@@ -46,9 +62,10 @@ func newDownloadTorrentImpl(info *metainfo.Info, hash string) (*downloadTorrentI
 		return nil, fmt.Errorf("nil torrent info")
 	}
 	impl := &downloadTorrentImpl{
-		hash:      hash,
-		open:      make(map[string]*os.File),
-		lastFlush: time.Now(),
+		hash:        hash,
+		pieceLength: info.PieceLength,
+		open:        make(map[string]*os.File),
+		lastFlush:   time.Now(),
 	}
 	var offset int64
 	for _, fi := range info.UpvertedFiles() {
@@ -111,6 +128,64 @@ func (t *downloadTorrentImpl) piecesPath() string {
 	return filepath.Join(downloadDirForHash(t.hash), "pieces.bin")
 }
 
+func (t *downloadTorrentImpl) findFile(rel string) *downloadStorageFile {
+	for i := range t.files {
+		if t.files[i].rel == rel {
+			return &t.files[i]
+		}
+	}
+	return nil
+}
+
+// removeFile marks a file as deleted, closes its handle and clears the
+// completion bits of every piece that overlaps it. The file on disk is left
+// untouched; the caller removes it after the storage releases the handle.
+func (t *downloadTorrentImpl) removeFile(rel string) []int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	sf := t.findFile(rel)
+	if sf == nil {
+		return nil
+	}
+	sf.deleted = true
+	if f, ok := t.open[sf.full]; ok {
+		_ = f.Close()
+		delete(t.open, sf.full)
+	}
+	if sf.length <= 0 || t.pieceLength <= 0 {
+		return nil
+	}
+	p0 := int(sf.offset / t.pieceLength)
+	p1 := int((sf.offset + sf.length - 1) / t.pieceLength)
+	var cleared []int
+	for p := p0; p <= p1; p++ {
+		if t.pieceComplete(p) {
+			t.setPieceComplete(p, false)
+			cleared = append(cleared, p)
+		}
+	}
+	if len(cleared) > 0 {
+		_ = t.flushPieces()
+	}
+	return cleared
+}
+
+func downloadStorageForHash(hashHex string) *downloadTorrentImpl {
+	downloadStorages.mu.Lock()
+	defer downloadStorages.mu.Unlock()
+	return downloadStorages.m[hashHex]
+}
+
+// clearDownloadFilePieces clears the piece completion bits for a file, using
+// the open storage when available so its in-memory bitmap stays in sync.
+func clearDownloadFilePieces(hashHex, relPath string) []int {
+	rel := filepath.ToSlash(relPath)
+	if impl := downloadStorageForHash(hashHex); impl != nil {
+		return impl.removeFile(rel)
+	}
+	return clearPiecesForFileOnDisk(hashHex, rel)
+}
+
 func (t *downloadTorrentImpl) pieceComplete(index int) bool {
 	if index < 0 || index/8 >= len(t.pieces) {
 		return false
@@ -162,6 +237,11 @@ func (t *downloadTorrentImpl) Piece(m metainfo.Piece) storage.PieceImpl {
 }
 
 func (t *downloadTorrentImpl) Close() error {
+	downloadStorages.mu.Lock()
+	if downloadStorages.m[t.hash] == t {
+		delete(downloadStorages.m, t.hash)
+	}
+	downloadStorages.mu.Unlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var firstErr error
@@ -221,6 +301,9 @@ func (p *downloadPiece) WriteAt(b []byte, off int64) (int, error) {
 	written := 0
 	for i := range t.files {
 		sf := &t.files[i]
+		if sf.deleted {
+			continue
+		}
 		fileStart := sf.offset
 		fileEnd := sf.offset + sf.length
 		if fileEnd <= abs || fileStart >= end {
@@ -271,6 +354,9 @@ func (p *downloadPiece) ReadAt(b []byte, off int64) (int, error) {
 	read := 0
 	for i := range t.files {
 		sf := &t.files[i]
+		if sf.deleted {
+			continue
+		}
 		fileStart := sf.offset
 		fileEnd := sf.offset + sf.length
 		if fileEnd <= abs || fileStart >= end {

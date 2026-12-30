@@ -163,6 +163,73 @@ func TestMergeDownloadFiles(t *testing.T) {
 	}
 }
 
+func TestMergeDownloadFilesPreservesSelected(t *testing.T) {
+	existing := []DownloadFileMeta{
+		{Id: 1, Path: "Movie/a.mkv", Length: 10, Selected: true},
+		{Id: 2, Path: "Movie/b.mkv", Length: 20, Selected: false},
+	}
+	added := []DownloadFileMeta{
+		{Id: 1, Path: "Movie/a.mkv", Length: 10, Selected: false},
+		{Id: 2, Path: "Movie/b.mkv", Length: 20, Selected: true},
+		{Id: 3, Path: "Movie/c.mkv", Length: 30, Selected: true},
+	}
+	merged := mergeDownloadFiles(existing, added)
+	if len(merged) != 3 {
+		t.Fatalf("merged %d files, want 3", len(merged))
+	}
+	if !merged[0].Selected {
+		t.Fatal("existing selected file lost its flag")
+	}
+	if merged[1].Selected {
+		t.Fatal("existing unselected file was overwritten by added")
+	}
+	if !merged[2].Selected {
+		t.Fatal("new file did not keep its selected flag")
+	}
+}
+
+func TestStatusFromMetaPaused(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := strings.Repeat("ab", 20)
+	meta := &DownloadMeta{
+		Hash:    hash,
+		Name:    "Movie",
+		Created: 1,
+		Files: []DownloadFileMeta{
+			{Id: 1, Path: "Movie/a.mkv", Length: 10, Selected: true},
+			{Id: 2, Path: "Movie/b.mkv", Length: 20, Selected: false},
+		},
+	}
+	if err := saveDownloadMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both files incomplete, file 1 selected -> paused.
+	st := statusFromMeta(meta)
+	if st.State != DownloadPaused {
+		t.Fatalf("state %q, want %q", st.State, DownloadPaused)
+	}
+	if len(st.Files) != 2 || !st.Files[0].Selected || st.Files[1].Selected {
+		t.Fatalf("selected flags not propagated: %+v", st.Files)
+	}
+
+	// No selected incomplete file -> partial.
+	meta.Files[0].Selected = false
+	st = statusFromMeta(meta)
+	if st.State != DownloadPartial {
+		t.Fatalf("state %q, want %q", st.State, DownloadPartial)
+	}
+
+	// All files complete -> done, even with selected flags set.
+	meta.Files[0].Selected = true
+	writeTestFullFile(t, hash, "Movie/a.mkv", 10)
+	writeTestFullFile(t, hash, "Movie/b.mkv", 20)
+	st = statusFromMeta(meta)
+	if st.State != DownloadDone {
+		t.Fatalf("state %q, want %q", st.State, DownloadDone)
+	}
+}
+
 func TestIsFileDownloaded(t *testing.T) {
 	setupDownloadTestDir(t)
 	hash := strings.Repeat("ab", 20)

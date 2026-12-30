@@ -128,8 +128,8 @@ test.each(['desktop', 'mobile'])(
       downloaded: 0,
       total: 200,
       files: [
-        { id: 17, downloaded: 0, length: 100 },
-        { id: 18, downloaded: 0, length: 100 },
+        { id: 17, downloaded: 0, length: 100, selected: true },
+        { id: 18, downloaded: 0, length: 100, selected: true },
       ],
     }
     axios.get.mockResolvedValue({ data: status })

@@ -2,13 +2,17 @@ import { memo, useMemo, useState } from 'react'
 import { Button, CircularProgress, IconButton, Menu, MenuItem } from '@material-ui/core'
 import CheckCircleOutlineIcon from '@material-ui/icons/CheckCircleOutline'
 import ChevronRightIcon from '@material-ui/icons/ChevronRight'
+import DeleteOutlineIcon from '@material-ui/icons/DeleteOutline'
 import ExpandMoreIcon from '@material-ui/icons/ExpandMore'
 import FileCopyOutlinedIcon from '@material-ui/icons/FileCopyOutlined'
 import FolderIcon from '@material-ui/icons/Folder'
 import FolderOpenIcon from '@material-ui/icons/FolderOpen'
 import GetAppIcon from '@material-ui/icons/GetApp'
 import InsertDriveFileOutlinedIcon from '@material-ui/icons/InsertDriveFileOutlined'
+import PauseCircleOutlineIcon from '@material-ui/icons/PauseCircleOutline'
+import PlayArrowIcon from '@material-ui/icons/PlayArrow'
 import SaveAltIcon from '@material-ui/icons/SaveAlt'
+import StopIcon from '@material-ui/icons/Stop'
 import CopyToClipboard from 'react-copy-to-clipboard'
 import { useTranslation } from 'react-i18next'
 import { streamHost } from 'utils/Hosts'
@@ -83,7 +87,7 @@ const flattenTree = (node, depth, isOpen, out = []) => {
 
 const AllFiles = memo(({ files, hash }) => {
   const { t } = useTranslation()
-  const { status, error, start, cancel } = useDownloadStatus(hash)
+  const { status, error, start, cancel, stop, removeFile } = useDownloadStatus(hash)
   // user choices: { [dirPath]: boolean }, everything else is opened/closed by default rules
   const [overrides, setOverrides] = useState({})
   // copy menu: { anchorEl, name, path } of the row it was opened for
@@ -121,20 +125,66 @@ const AllFiles = memo(({ files, hash }) => {
 
   const renderServerDownload = file => {
     const fileState = fileStatus.get(file.id)
+    const deleteButton = (
+      <IconButton size='small' title={t('DeleteFile')} aria-label={t('DeleteFile')} onClick={() => removeFile(file.id)}>
+        <DeleteOutlineIcon />
+      </IconButton>
+    )
     if (fileState?.complete) {
       return (
-        <span className='tree-download-done' title={t('Downloaded')}>
-          <CheckCircleOutlineIcon style={{ opacity: 1 }} />
-        </span>
+        <>
+          <span className='tree-download-done' title={t('Downloaded')}>
+            <CheckCircleOutlineIcon style={{ opacity: 1 }} />
+          </span>
+          {deleteButton}
+        </>
       )
     }
-    if (fileState && isDownloading) {
+    if (fileState && isDownloading && fileState.selected) {
       const percent =
         fileState.length > 0 ? Math.min(100, Math.round((fileState.downloaded / fileState.length) * 100)) : 0
       return (
-        <span className='tree-download-progress' title={`${t('Downloading')}: ${percent}%`}>
-          <CircularProgress size={18} variant='determinate' value={percent} style={{ opacity: 1 }} />
-        </span>
+        <>
+          <span className='tree-download-progress' title={`${t('Downloading')}: ${percent}%`}>
+            <CircularProgress size={18} variant='determinate' value={percent} style={{ opacity: 1 }} />
+          </span>
+          <IconButton
+            size='small'
+            title={t('StopDownload')}
+            aria-label={t('StopDownload')}
+            onClick={() => stop(file.id)}
+          >
+            <StopIcon />
+          </IconButton>
+        </>
+      )
+    }
+    if (fileState && !fileState.complete && fileState.selected && !isDownloading) {
+      return (
+        <>
+          <span className='tree-download-paused' title={t('Paused')}>
+            <PauseCircleOutlineIcon style={{ opacity: 1 }} />
+          </span>
+          <IconButton size='small' title={t('Resume')} aria-label={t('Resume')} onClick={() => start(file.id)}>
+            <PlayArrowIcon />
+          </IconButton>
+          {deleteButton}
+        </>
+      )
+    }
+    if (fileState && !fileState.complete && !fileState.selected) {
+      return (
+        <>
+          <IconButton
+            size='small'
+            title={t('DownloadToServer')}
+            aria-label={t('DownloadToServer')}
+            onClick={() => start(file.id)}
+          >
+            <SaveAltIcon />
+          </IconButton>
+          {deleteButton}
+        </>
       )
     }
     return (
@@ -169,6 +219,13 @@ const AllFiles = memo(({ files, hash }) => {
             </>
           ) : status?.state === 'done' ? (
             <span className='tree-download-status'>{t('Downloaded')}</span>
+          ) : status?.state === 'paused' ? (
+            <>
+              <span className='tree-download-status'>{t('Paused')}</span>
+              <Button onClick={() => start(0)} variant='outlined' color='primary' size='small'>
+                {t('ResumeAll')}
+              </Button>
+            </>
           ) : (
             <>
               {hasError && <span className='tree-download-status'>{t('DownloadError')}</span>}

@@ -87,5 +87,43 @@ export default function useDownloadStatus(hash) {
       })
   }, [hash, refresh])
 
-  return { status, error, start, cancel, refresh }
+  const stop = useCallback(
+    index => {
+      setError(null)
+      return axios
+        .post(downloadsHost(), { action: 'stop', hash, index })
+        .then(({ data }) => {
+          setStatus(data)
+          return data
+        })
+        .catch(err => {
+          setError(err)
+          return null
+        })
+    },
+    [hash],
+  )
+
+  const removeFile = useCallback(
+    index => {
+      setError(null)
+      return axios
+        .post(downloadsHost(), { action: 'remove', hash, index })
+        .then(({ data }) => {
+          setStatus(data ?? null)
+          return data
+        })
+        .catch(err => {
+          if (err?.response?.status === 404) {
+            setStatus(null)
+            return null
+          }
+          setError(err)
+          return null
+        })
+    },
+    [hash],
+  )
+
+  return { status, error, start, cancel, stop, removeFile, refresh }
 }

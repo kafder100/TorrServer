@@ -32,6 +32,21 @@ func downloads(c *gin.Context) {
 			return
 		}
 		c.JSON(http.StatusOK, st)
+	case "stop":
+		if req.Hash == "" {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "hash is empty"})
+			return
+		}
+		if req.Index <= 0 {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "index is required"})
+			return
+		}
+		st, err := torr.StopDownloadFile(req.Hash, req.Index)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, st)
 	case "cancel":
 		if req.Hash == "" {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "hash is empty"})
@@ -45,6 +60,15 @@ func downloads(c *gin.Context) {
 	case "remove":
 		if req.Hash == "" {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "hash is empty"})
+			return
+		}
+		if req.Index > 0 {
+			st, err := torr.RemoveDownloadFile(req.Hash, req.Index)
+			if err != nil {
+				c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(http.StatusOK, st)
 			return
 		}
 		if err := torr.RemoveDownload(req.Hash); err != nil {
