@@ -43,5 +43,9 @@ Modifications made on 2026-12-30:
   responsive mode, which returned chunks before the piece SHA1 was verified; a corrupt
   piece from a bad peer could reach the player as a decode error. Streaming now waits
   for verified pieces. The `ResponsiveMode` setting remains for other paths.
+- **Download speed from received bytes.** Download speed is computed from the
+  torrent's cumulative `BytesReadUsefulData` counter (payload bytes as chunks
+  arrive) instead of completed pieces, so the UI and log no longer show 0 between
+  piece completions.
 - **Tests.** Unit tests for download path sanitization, download status, Range serving
   from disk, and the direct-to-disk storage.

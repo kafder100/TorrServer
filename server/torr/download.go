@@ -809,21 +809,47 @@ func reapplyWatchedPriorities(hashHex string) {
 	}
 }
 
+// nextSpeed derives the per-second speed from a cumulative byte counter. The
+// first sample only establishes the baseline so a torrent that appears mid-task
+// does not report its whole lifetime total as one second of speed.
+func nextSpeed(cur, last int64, haveLast bool) (speed float64, nextLast int64, nextHaveLast bool) {
+	if !haveLast {
+		return 0, cur, true
+	}
+	delta := cur - last
+	if delta < 0 {
+		delta = 0
+	}
+	return float64(delta), cur, true
+}
+
 func (t *downloadTask) speedLoop(stop <-chan struct{}) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	t.mu.Lock()
-	last := t.downloaded
-	t.mu.Unlock()
+	var last int64
+	haveLast := false
 	for {
 		select {
 		case <-stop:
 			return
 		case <-ticker.C:
+			tor := t.getDLTorrent()
+			if tor == nil {
+				t.mu.Lock()
+				t.speed = 0
+				t.mu.Unlock()
+				last = 0
+				haveLast = false
+				continue
+			}
+			// Stats locks the client, so read it outside t.mu.
+			stats := tor.Stats()
+			cur := stats.BytesReadUsefulData.Int64()
+			speed, nextLast, nextHaveLast := nextSpeed(cur, last, haveLast)
+			last = nextLast
+			haveLast = nextHaveLast
 			t.mu.Lock()
-			cur := t.downloaded
-			t.speed = float64(cur - last)
-			last = cur
+			t.speed = speed
 			t.mu.Unlock()
 		}
 	}
