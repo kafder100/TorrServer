@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"server/settings"
+
+	"github.com/anacrolix/torrent/bencode"
 )
 
 // setupDownloadTestDir points the download directory at a temp folder and
@@ -261,5 +263,130 @@ func TestServeDownloadedFileRange(t *testing.T) {
 	resp = httptest.NewRecorder()
 	if ServeDownloadedFile(hash, 1, req, resp) {
 		t.Fatal("ServeDownloadedFile served an incomplete file")
+	}
+}
+
+// writeTestPieces writes the piece completion bitmap for a direct-to-disk
+// download.
+func writeTestPieces(t *testing.T, hash string, bits []byte) {
+	t.Helper()
+	dir := downloadDirForHash(hash)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pieces.bin"), bits, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeTestFullFile creates a zero-filled file of the given size at the
+// torrent-relative path, mimicking direct-to-disk storage that extends the file
+// before all pieces are written.
+func writeTestFullFile(t *testing.T, hash, rel string, size int64) {
+	t.Helper()
+	full, err := downloadFilePath(hash, rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, make([]byte, size), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDownloadedFileStateUsesBitmap(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := strings.Repeat("ab", 20)
+	info := testDownloadInfo()
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatalf("bencode.Marshal: %v", err)
+	}
+	meta := &DownloadMeta{
+		Hash:      hash,
+		Name:      "Movie",
+		Created:   123,
+		InfoBytes: infoBytes,
+		Files: []DownloadFileMeta{
+			{Id: 1, Path: "Movie/a.bin", Length: 6},
+			{Id: 2, Path: "Movie/b.bin", Length: 6},
+		},
+	}
+	if err := saveDownloadMeta(meta); err != nil {
+		t.Fatalf("saveDownloadMeta: %v", err)
+	}
+	writeTestFullFile(t, hash, "Movie/a.bin", 6)
+	writeTestFullFile(t, hash, "Movie/b.bin", 6)
+
+	// Only piece 0 (a.bin[0:4]) is complete; both files are full size on disk.
+	writeTestPieces(t, hash, []byte{0b001})
+	if dl, complete := downloadedFileState(hash, "Movie/a.bin", 6); dl != 4 || complete {
+		t.Fatalf("a.bin with piece 0 only: downloaded=%d complete=%v, want 4/false", dl, complete)
+	}
+	if dl, complete := downloadedFileState(hash, "Movie/b.bin", 6); dl != 0 || complete {
+		t.Fatalf("b.bin with piece 0 only: downloaded=%d complete=%v, want 0/false", dl, complete)
+	}
+
+	// Pieces 0 and 2 complete: a.bin has 4 bytes, b.bin has 4 bytes (piece 2).
+	writeTestPieces(t, hash, []byte{0b101})
+	if dl, complete := downloadedFileState(hash, "Movie/a.bin", 6); dl != 4 || complete {
+		t.Fatalf("a.bin with pieces 0,2: downloaded=%d complete=%v, want 4/false", dl, complete)
+	}
+	if dl, complete := downloadedFileState(hash, "Movie/b.bin", 6); dl != 4 || complete {
+		t.Fatalf("b.bin with pieces 0,2: downloaded=%d complete=%v, want 4/false", dl, complete)
+	}
+
+	// All pieces complete: both files are complete.
+	writeTestPieces(t, hash, []byte{0b111})
+	if dl, complete := downloadedFileState(hash, "Movie/a.bin", 6); dl != 6 || !complete {
+		t.Fatalf("a.bin with all pieces: downloaded=%d complete=%v, want 6/true", dl, complete)
+	}
+	if dl, complete := downloadedFileState(hash, "Movie/b.bin", 6); dl != 6 || !complete {
+		t.Fatalf("b.bin with all pieces: downloaded=%d complete=%v, want 6/true", dl, complete)
+	}
+}
+
+func TestServeDownloadedFileRejectsIncompleteBitmap(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := strings.Repeat("ab", 20)
+	info := testDownloadInfo()
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatalf("bencode.Marshal: %v", err)
+	}
+	meta := &DownloadMeta{
+		Hash:      hash,
+		Name:      "Movie",
+		Created:   123,
+		InfoBytes: infoBytes,
+		Files:     []DownloadFileMeta{{Id: 1, Path: "Movie/a.bin", Length: 6}},
+	}
+	if err := saveDownloadMeta(meta); err != nil {
+		t.Fatalf("saveDownloadMeta: %v", err)
+	}
+	writeTestFullFile(t, hash, "Movie/a.bin", 6)
+
+	// Full-size file on disk, but piece 1 (a.bin[4:6]) is not complete.
+	writeTestPieces(t, hash, []byte{0b001})
+	req := httptest.NewRequest(http.MethodGet, "/play/"+hash+"/1", nil)
+	resp := httptest.NewRecorder()
+	if ServeDownloadedFile(hash, 1, req, resp) {
+		t.Fatal("ServeDownloadedFile served a file with an incomplete piece bitmap")
+	}
+	if resp.Body.Len() != 0 {
+		t.Fatalf("ServeDownloadedFile wrote %d bytes for an incomplete file", resp.Body.Len())
+	}
+
+	// Once every piece is complete the file is served from disk.
+	writeTestPieces(t, hash, []byte{0b111})
+	req = httptest.NewRequest(http.MethodGet, "/play/"+hash+"/1", nil)
+	resp = httptest.NewRecorder()
+	if !ServeDownloadedFile(hash, 1, req, resp) {
+		t.Fatal("ServeDownloadedFile returned false for a complete bitmap")
+	}
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status %d, want %d", resp.Code, http.StatusOK)
 	}
 }
