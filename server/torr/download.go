@@ -424,8 +424,19 @@ func (t *downloadTask) run() {
 				file = fileByPath[fs.Path]
 			}
 			if file != nil {
-				done = fileDownloaded(file)
-				complete = done >= fs.Length
+				verified := fileDownloaded(file)
+				complete = verified >= fs.Length
+				done = verified
+				if isTarget {
+					// Include bytes written for not-yet-verified pieces so the
+					// progress moves while a 4 MB piece is still in flight.
+					if written := downloadFileWritten(t.hash, fs.Path); written > 0 {
+						done += written
+						if done > fs.Length {
+							done = fs.Length
+						}
+					}
+				}
 			} else {
 				// Not a target of this task (or missing from the torrent):
 				// trust the file on disk.

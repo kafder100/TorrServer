@@ -44,6 +44,9 @@ type downloadStorageFile struct {
 	offset  int64
 	length  int64
 	deleted bool
+	// written counts bytes written for pieces that are not verified yet, so
+	// the UI can show progress while a large piece is still downloading.
+	written int64
 }
 
 type downloadTorrentImpl struct {
@@ -148,6 +151,7 @@ func (t *downloadTorrentImpl) removeFile(rel string) []int {
 		return nil
 	}
 	sf.deleted = true
+	sf.written = 0
 	if f, ok := t.open[sf.full]; ok {
 		_ = f.Close()
 		delete(t.open, sf.full)
@@ -184,6 +188,29 @@ func clearDownloadFilePieces(hashHex, relPath string) []int {
 		return impl.removeFile(rel)
 	}
 	return clearPiecesForFileOnDisk(hashHex, rel)
+}
+
+// fileWritten returns bytes written to a file for pieces that are not verified
+// yet. It is progress for the UI only; completeness still comes from pieces.bin.
+func (t *downloadTorrentImpl) fileWritten(rel string) int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	sf := t.findFile(rel)
+	if sf == nil || sf.deleted || sf.written <= 0 {
+		return 0
+	}
+	if sf.written > sf.length {
+		return sf.length
+	}
+	return sf.written
+}
+
+func downloadFileWritten(hashHex, relPath string) int64 {
+	impl := downloadStorageForHash(hashHex)
+	if impl == nil {
+		return 0
+	}
+	return impl.fileWritten(filepath.ToSlash(relPath))
 }
 
 func (t *downloadTorrentImpl) pieceComplete(index int) bool {
@@ -324,6 +351,7 @@ func (p *downloadPiece) WriteAt(b []byte, off int64) (int, error) {
 		data := b[writeStart-abs : writeEnd-abs]
 		n, err := f.WriteAt(data, writeStart-fileStart)
 		written += n
+		sf.written += int64(n)
 		if err != nil {
 			return written, err
 		}
@@ -398,6 +426,27 @@ func (p *downloadPiece) MarkComplete() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.setPieceComplete(p.index, true)
+	// The piece's bytes are now counted as verified, so drop them from the
+	// partial-written progress to avoid double counting.
+	pieceStart := p.offset
+	pieceEnd := p.offset + p.length
+	for i := range t.files {
+		sf := &t.files[i]
+		start := pieceStart
+		if sf.offset > start {
+			start = sf.offset
+		}
+		end := pieceEnd
+		if sf.offset+sf.length < end {
+			end = sf.offset + sf.length
+		}
+		if end > start {
+			sf.written -= end - start
+			if sf.written < 0 {
+				sf.written = 0
+			}
+		}
+	}
 	if time.Since(t.lastFlush) >= 5*time.Second {
 		_ = t.flushPieces()
 	}

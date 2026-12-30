@@ -232,6 +232,37 @@ func TestDownloadStorageReadMissingClearsCompletion(t *testing.T) {
 	}
 }
 
+func TestDownloadStorageWrittenProgress(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := metainfo.NewHashFromHex(strings.Repeat("78", 20))
+	info := testDownloadInfo()
+	impl, err := newDownloadTorrentImpl(info, hash.HexString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer impl.Close()
+
+	piece0 := impl.Piece(info.Piece(0)).(*downloadPiece)
+	if _, err := piece0.WriteAt([]byte("AB"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := impl.fileWritten("Movie/a.bin"); got != 2 {
+		t.Fatalf("fileWritten = %d, want 2", got)
+	}
+	if _, err := piece0.WriteAt([]byte("CD"), 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := piece0.MarkComplete(); err != nil {
+		t.Fatal(err)
+	}
+	if got := impl.fileWritten("Movie/a.bin"); got != 0 {
+		t.Fatalf("fileWritten after MarkComplete = %d, want 0", got)
+	}
+	if c := piece0.Completion(); !c.Complete {
+		t.Fatal("piece 0 should be complete")
+	}
+}
+
 func TestDownloadStorageRemoveFile(t *testing.T) {
 	setupDownloadTestDir(t)
 	hash := metainfo.NewHashFromHex(strings.Repeat("56", 20))
