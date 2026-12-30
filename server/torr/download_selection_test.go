@@ -9,6 +9,107 @@ import (
 	"github.com/anacrolix/torrent/bencode"
 )
 
+func TestApplyDownloadSelection(t *testing.T) {
+	existing := []DownloadFileMeta{
+		{Id: 1, Path: "Movie/complete.bin", Length: 6, Selected: true},
+		{Id: 27, Path: "Movie/target.bin", Length: 6},
+		{Id: 28, Path: "Movie/stale.bin", Length: 6, Selected: true},
+	}
+	all := []DownloadFileMeta{
+		{Id: 1, Path: "Movie/complete.bin", Length: 6},
+		{Id: 27, Path: "Movie/target.bin", Length: 6},
+		{Id: 28, Path: "Movie/stale.bin", Length: 6},
+	}
+	merged := mergeDownloadFiles(existing, all)
+	applyDownloadSelection(merged, map[int]bool{27: true})
+	for _, f := range merged {
+		want := f.Id == 27
+		if f.Selected != want {
+			t.Fatalf("file %d Selected = %v, want %v", f.Id, f.Selected, want)
+		}
+	}
+
+	applyDownloadSelection(merged, nil)
+	for _, f := range merged {
+		if !f.Selected {
+			t.Fatalf("file %d Selected = false, want true for whole-torrent start", f.Id)
+		}
+	}
+}
+
+func TestAddTargetParallel(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := strings.Repeat("ac", 20)
+	meta := &DownloadMeta{
+		Hash:    hash,
+		Name:    "Movie",
+		Created: 1,
+		Files: []DownloadFileMeta{
+			{Id: 1, Path: "Movie/a.bin", Length: 6, Selected: true},
+		},
+	}
+	if err := saveDownloadMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+	task := &downloadTask{
+		hash:  hash,
+		meta:  meta,
+		state: DownloadDownloading,
+		allFiles: []DownloadFileMeta{
+			{Id: 1, Path: "Movie/a.bin", Length: 6},
+			{Id: 2, Path: "Movie/b.bin", Length: 10},
+		},
+		files:   []DownloadFileStatus{{Id: 1, Path: "Movie/a.bin", Length: 6, Selected: true}},
+		fileIDs: map[int]bool{1: true},
+		total:   6,
+	}
+	downloads.mu.Lock()
+	downloads.tasks[hash] = task
+	downloads.mu.Unlock()
+	t.Cleanup(func() {
+		downloads.mu.Lock()
+		delete(downloads.tasks, hash)
+		downloads.mu.Unlock()
+	})
+
+	added, err := task.addTarget(2)
+	if err != nil {
+		t.Fatalf("addTarget: %v", err)
+	}
+	if !added {
+		t.Fatal("addTarget returned false for an active task")
+	}
+	task.mu.Lock()
+	if !task.fileIDs[1] || !task.fileIDs[2] {
+		t.Fatalf("fileIDs = %v, want both 1 and 2 as targets", task.fileIDs)
+	}
+	if len(task.files) != 2 {
+		t.Fatalf("files = %+v, want both files", task.files)
+	}
+	for _, f := range task.files {
+		if !f.Selected {
+			t.Fatalf("file %d Selected = false, want true", f.Id)
+		}
+	}
+	if task.total != 16 {
+		t.Fatalf("total = %d, want 16", task.total)
+	}
+	task.mu.Unlock()
+
+	saved, err := LoadDownloadMeta(hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.Files) != 2 {
+		t.Fatalf("saved meta files = %+v, want 2 entries", saved.Files)
+	}
+	for _, f := range saved.Files {
+		if !f.Selected {
+			t.Fatalf("saved file %d Selected = false, want true", f.Id)
+		}
+	}
+}
+
 func TestStopDownloadFile(t *testing.T) {
 	setupDownloadTestDir(t)
 	hash := strings.Repeat("ab", 20)

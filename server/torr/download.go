@@ -249,11 +249,7 @@ func StartDownload(hashHex string, index int) (*DownloadStatus, error) {
 			newFiles = append(newFiles, f)
 		}
 		meta.Files = mergeDownloadFiles(existingFiles, newFiles)
-		for i := range meta.Files {
-			if targetIDs == nil || targetIDs[meta.Files[i].Id] {
-				meta.Files[i].Selected = true
-			}
-		}
+		applyDownloadSelection(meta.Files, targetIDs)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		task = &downloadTask{
@@ -296,6 +292,16 @@ func StartDownload(hashHex string, index int) (*DownloadStatus, error) {
 
 		go task.run()
 		return task.Status(), nil
+	}
+}
+
+// applyDownloadSelection marks exactly the target files as selected and clears
+// the flag on every other merged entry, so a file marked selected by an earlier
+// download is not shown as downloading when this task only targets another one.
+// A nil targetIDs selects every file.
+func applyDownloadSelection(files []DownloadFileMeta, targetIDs map[int]bool) {
+	for i := range files {
+		files[i].Selected = targetIDs == nil || targetIDs[files[i].Id]
 	}
 }
 

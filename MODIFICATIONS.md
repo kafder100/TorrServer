@@ -25,7 +25,8 @@ Modifications made on 2026-12-30:
   adds them to the active download task; their pieces are downloaded concurrently at
   full speed. Metadata is merged so previously downloaded files stay available.
 - **Selective downloads and per-file stop/delete.** Starting a single file downloads
-  only that file; starting with index 0 downloads all files. The selected files are
+  only that file and clears the selection flag on other files; starting with index 0
+  downloads all files. The selected files are
   remembered in `torrent.json` (`selected`), and an inactive download with selected
   but incomplete files reports the `paused` state. A single file can be stopped
   (`stop` action) without canceling the rest of the task, or removed (`remove` with
