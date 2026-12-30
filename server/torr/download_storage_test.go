@@ -266,6 +266,81 @@ func TestDownloadStorageWrittenProgress(t *testing.T) {
 	}
 }
 
+func TestDownloadStorageCloseFileForPathReleasesHandle(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := metainfo.NewHashFromHex(strings.Repeat("8a", 20))
+	info := testDownloadInfo()
+	impl, err := newDownloadTorrentImpl(info, hash.HexString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer impl.Close()
+
+	piece0 := impl.Piece(info.Piece(0)).(*downloadPiece)
+	if _, err := piece0.WriteAt([]byte("ABCD"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if !impl.closeFileForPath("Movie/a.bin") {
+		t.Fatal("closeFileForPath did not close the cached handle")
+	}
+	aFull, err := downloadFilePath(hash.HexString(), "Movie/a.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(aFull); err != nil {
+		t.Fatalf("remove a.bin after closeFileForPath: %v", err)
+	}
+	if n, err := piece0.ReadAt(make([]byte, 4), 0); err != io.EOF || n != 0 {
+		t.Fatalf("ReadAt after closeFileForPath = %d, %v, want 0, EOF", n, err)
+	}
+	if _, err := os.Stat(aFull); !os.IsNotExist(err) {
+		t.Fatalf("ReadAt recreated the removed file: %v", err)
+	}
+}
+
+func TestClearDownloadFilePiecesClosesAllImpls(t *testing.T) {
+	setupDownloadTestDir(t)
+	hashObj := metainfo.NewHashFromHex(strings.Repeat("8b", 20))
+	hash := hashObj.HexString()
+	info := testDownloadInfo()
+	impls := make([]*downloadTorrentImpl, 0, 2)
+	for i := 0; i < 2; i++ {
+		st, err := (downloadStorage{}).OpenTorrent(info, hashObj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		impls = append(impls, st.(*downloadTorrentImpl))
+	}
+	t.Cleanup(func() {
+		for _, impl := range impls {
+			impl.Close()
+		}
+	})
+	// The hash map only keeps the second impl; the first still holds a handle.
+	for _, impl := range impls {
+		piece0 := impl.Piece(info.Piece(0)).(*downloadPiece)
+		if _, err := piece0.WriteAt([]byte("ABCD"), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clearDownloadFilePieces(hash, "Movie/a.bin")
+	aFull, err := downloadFilePath(hash, "Movie/a.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(aFull); err != nil {
+		t.Fatalf("remove a.bin after clearDownloadFilePieces: %v", err)
+	}
+	for i, impl := range impls {
+		impl.mu.Lock()
+		_, open := impl.open[aFull]
+		impl.mu.Unlock()
+		if open {
+			t.Fatalf("impl %d still has a handle for a.bin", i)
+		}
+	}
+}
+
 func TestDownloadStorageRemoveFile(t *testing.T) {
 	setupDownloadTestDir(t)
 	hash := metainfo.NewHashFromHex(strings.Repeat("56", 20))

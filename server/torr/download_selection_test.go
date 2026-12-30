@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/anacrolix/torrent/bencode"
+	"github.com/anacrolix/torrent/metainfo"
 )
 
 func TestApplyDownloadSelection(t *testing.T) {
@@ -434,6 +435,72 @@ func TestRemoveDownloadFile(t *testing.T) {
 	}
 	if _, err := os.Stat(downloadDirForHash(hash)); !os.IsNotExist(err) {
 		t.Fatalf("download dir still exists: %v", err)
+	}
+}
+
+func TestRemoveDownloadFileClosesHandlesAcrossImpls(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := strings.Repeat("d1", 20)
+	info := testDownloadInfo()
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := &DownloadMeta{
+		Hash:      hash,
+		Name:      "Movie",
+		Created:   1,
+		InfoBytes: infoBytes,
+		Files: []DownloadFileMeta{
+			{Id: 1, Path: "Movie/a.bin", Length: 6, Selected: true},
+			{Id: 2, Path: "Movie/b.bin", Length: 6, Selected: true},
+		},
+	}
+	if err := saveDownloadMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFullFile(t, hash, "Movie/a.bin", 6)
+	writeTestFullFile(t, hash, "Movie/b.bin", 6)
+	writeTestPieces(t, hash, []byte{0b111})
+
+	hashObj := metainfo.NewHashFromHex(hash)
+	impls := make([]*downloadTorrentImpl, 0, 2)
+	for i := 0; i < 2; i++ {
+		st, err := (downloadStorage{}).OpenTorrent(info, hashObj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		impls = append(impls, st.(*downloadTorrentImpl))
+	}
+	t.Cleanup(func() {
+		for _, impl := range impls {
+			impl.Close()
+		}
+	})
+	for _, impl := range impls {
+		piece2 := impl.Piece(info.Piece(2)).(*downloadPiece)
+		if _, err := piece2.WriteAt([]byte("IJKL"), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bFull, err := downloadFilePath(hash, "Movie/b.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := RemoveDownloadFile(hash, 2); err != nil {
+		t.Fatalf("RemoveDownloadFile: %v", err)
+	}
+	if _, err := os.Stat(bFull); !os.IsNotExist(err) {
+		t.Fatalf("b.bin still exists after RemoveDownloadFile: %v", err)
+	}
+	for i, impl := range impls {
+		impl.mu.Lock()
+		_, open := impl.open[bFull]
+		impl.mu.Unlock()
+		if open {
+			t.Fatalf("impl %d still has a handle for b.bin", i)
+		}
 	}
 }
 

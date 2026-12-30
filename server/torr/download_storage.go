@@ -1,10 +1,12 @@
 package torr
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +27,7 @@ func (downloadStorage) OpenTorrent(info *metainfo.Info, infoHash metainfo.Hash) 
 	}
 	downloadStorages.mu.Lock()
 	downloadStorages.m[infoHash.HexString()] = impl
+	downloadStorages.all = append(downloadStorages.all, impl)
 	downloadStorages.mu.Unlock()
 	return impl, nil
 }
@@ -32,10 +35,13 @@ func (downloadStorage) OpenTorrent(info *metainfo.Info, infoHash metainfo.Hash) 
 func (downloadStorage) Close() error { return nil }
 
 // downloadStorages maps a torrent hash to its open direct-to-disk storage so
-// file removal can close the file handle and clear piece bits in memory.
+// file removal can close the file handle and clear piece bits in memory. all
+// keeps every live impl: the map only points at the latest one, but an older
+// torrent or stream client may still hold handles for the same hash.
 var downloadStorages = struct {
-	mu sync.Mutex
-	m  map[string]*downloadTorrentImpl
+	mu  sync.Mutex
+	m   map[string]*downloadTorrentImpl
+	all []*downloadTorrentImpl
 }{m: make(map[string]*downloadTorrentImpl)}
 
 type downloadStorageFile struct {
@@ -231,14 +237,16 @@ func (t *downloadTorrentImpl) removeFile(rel string) []int {
 	defer t.mu.Unlock()
 	sf := t.findFile(rel)
 	if sf == nil {
+		// A stale impl may still cache the handle even when its file list no
+		// longer matches the metadata; close it by the derived full path too.
+		if full, err := downloadFilePath(t.hash, rel); err == nil {
+			t.closeHandleLocked(full)
+		}
 		return nil
 	}
 	sf.deleted = true
 	sf.written = 0
-	if f, ok := t.open[sf.full]; ok {
-		_ = f.Close()
-		delete(t.open, sf.full)
-	}
+	t.closeHandleLocked(sf.full)
 	if sf.length <= 0 || t.pieceLength <= 0 {
 		return nil
 	}
@@ -264,14 +272,137 @@ func downloadStorageForHash(hashHex string) *downloadTorrentImpl {
 	return downloadStorages.m[hashHex]
 }
 
+// downloadStoragesForHash returns every live storage impl for the torrent,
+// including one no longer present in the hash map.
+func downloadStoragesForHash(hashHex string) []*downloadTorrentImpl {
+	downloadStorages.mu.Lock()
+	defer downloadStorages.mu.Unlock()
+	var impls []*downloadTorrentImpl
+	for _, impl := range downloadStorages.all {
+		if impl.hash == hashHex {
+			impls = append(impls, impl)
+		}
+	}
+	if primary := downloadStorages.m[hashHex]; primary != nil {
+		found := false
+		for _, impl := range impls {
+			if impl == primary {
+				found = true
+				break
+			}
+		}
+		if !found {
+			impls = append(impls, primary)
+		}
+	}
+	return impls
+}
+
+// closeHandleLocked closes the cached handle for full when one is open. Windows
+// paths are case-insensitive, so a differently-cased cached key still matches.
+// The caller must hold t.mu.
+func (t *downloadTorrentImpl) closeHandleLocked(full string) bool {
+	if full == "" {
+		return false
+	}
+	target := filepath.Clean(full)
+	closed := false
+	for path, f := range t.open {
+		clean := filepath.Clean(path)
+		if clean != target && !(runtime.GOOS == "windows" && strings.EqualFold(clean, target)) {
+			continue
+		}
+		_ = f.Close()
+		delete(t.open, path)
+		closed = true
+	}
+	return closed
+}
+
+// closeFileForPath closes any cached handle for rel and marks the file deleted
+// so a later piece read or write cannot reopen it.
+func (t *downloadTorrentImpl) closeFileForPath(rel string) bool {
+	if t == nil {
+		return false
+	}
+	full, err := downloadFilePath(t.hash, rel)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	closed := false
+	if err == nil {
+		closed = t.closeHandleLocked(full)
+	}
+	if sf := t.findFile(rel); sf != nil {
+		sf.deleted = true
+		if t.closeHandleLocked(sf.full) {
+			closed = true
+		}
+	}
+	return closed
+}
+
+// closeDownloadFileHandles closes the path's handle in every storage impl for
+// the hash, even one that was overwritten in downloadStorages.m.
+func closeDownloadFileHandles(hashHex, relPath string) bool {
+	rel := filepath.ToSlash(relPath)
+	closed := false
+	for _, impl := range downloadStoragesForHash(hashHex) {
+		if impl.closeFileForPath(rel) {
+			closed = true
+		}
+	}
+	return closed
+}
+
+// closeAllDownloadFileHandles releases every handle held for the hash, used
+// when the whole download directory is being removed.
+func closeAllDownloadFileHandles(hashHex string) {
+	for _, impl := range downloadStoragesForHash(hashHex) {
+		impl.mu.Lock()
+		for path, f := range impl.open {
+			_ = f.Close()
+			delete(impl.open, path)
+		}
+		impl.mu.Unlock()
+	}
+}
+
 // clearDownloadFilePieces clears the piece completion bits for a file, using
-// the open storage when available so its in-memory bitmap stays in sync.
+// every open storage for the hash so each in-memory bitmap stays in sync and
+// each cached file handle is released.
 func clearDownloadFilePieces(hashHex, relPath string) []int {
 	rel := filepath.ToSlash(relPath)
-	if impl := downloadStorageForHash(hashHex); impl != nil {
-		return impl.removeFile(rel)
+	impls := downloadStoragesForHash(hashHex)
+	if len(impls) == 0 {
+		return clearPiecesForFileOnDisk(hashHex, rel)
 	}
-	return clearPiecesForFileOnDisk(hashHex, rel)
+	var cleared []int
+	for _, impl := range impls {
+		c := impl.removeFile(rel)
+		if len(cleared) == 0 {
+			cleared = c
+		}
+		impl.closeFileForPath(rel)
+	}
+	return cleared
+}
+
+// downloadFileTracked reports whether the file is still listed in the saved
+// download metadata. Missing metadata (raw storage tests, legacy data) is
+// treated as tracked so plain piece I/O keeps working; an existing metadata
+// entry without the file means it was removed and must not be reopened.
+func downloadFileTracked(hashHex, rel string) bool {
+	meta, err := LoadDownloadMeta(hashHex)
+	if err != nil || meta == nil {
+		return true
+	}
+	rel = filepath.ToSlash(rel)
+	for _, f := range meta.Files {
+		if filepath.ToSlash(f.Path) == rel {
+			return true
+		}
+	}
+	return false
 }
 
 // fileWritten returns bytes written to a file for pieces that are not verified
@@ -352,6 +483,12 @@ func (t *downloadTorrentImpl) Close() error {
 	if downloadStorages.m[t.hash] == t {
 		delete(downloadStorages.m, t.hash)
 	}
+	for i, impl := range downloadStorages.all {
+		if impl == t {
+			downloadStorages.all = append(downloadStorages.all[:i], downloadStorages.all[i+1:]...)
+			break
+		}
+	}
 	downloadStorages.mu.Unlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -371,8 +508,15 @@ func (t *downloadTorrentImpl) Close() error {
 // getFile returns the cached handle for a file, opening it on first use. The
 // caller must hold t.mu.
 func (t *downloadTorrentImpl) getFile(sf *downloadStorageFile, create bool) (*os.File, error) {
+	if sf.deleted {
+		return nil, os.ErrNotExist
+	}
 	if f, ok := t.open[sf.full]; ok {
 		return f, nil
+	}
+	if !downloadFileTracked(t.hash, sf.rel) {
+		sf.deleted = true
+		return nil, os.ErrNotExist
 	}
 	flags := os.O_RDWR
 	if create {
@@ -430,6 +574,11 @@ func (p *downloadPiece) WriteAt(b []byte, off int64) (int, error) {
 		}
 		f, err := t.getFile(sf, true)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// The file was removed from the download metadata while this
+				// piece was in flight; skip it instead of recreating the file.
+				continue
+			}
 			return written, err
 		}
 		data := b[writeStart-abs : writeEnd-abs]

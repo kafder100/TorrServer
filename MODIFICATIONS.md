@@ -32,7 +32,8 @@ Modifications made on 2026-12-30:
   (`pause` action, keeps the selected files) and one file can be paused per-file
   (`pause_file` action, keeps the file selected and reports `paused`), or stopped
   (`stop` action) without canceling the rest of the task, or removed (`remove` with
-  an index) which stops it, clears its piece bits, deletes it from disk (retrying
+  an index) which stops it, clears its piece bits, closes every cached file handle
+  across all download storage instances for the torrent, deletes it from disk (retrying
   transient Windows file locks in the background) and drops it
   from the metadata; removing the last file deletes the download directory.
   A boundary piece shared with a surviving neighbour file is not cleared on removal,

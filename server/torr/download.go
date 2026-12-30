@@ -1483,12 +1483,7 @@ func RemoveDownloadFile(hashHex string, index int) (*DownloadStatus, error) {
 			log.TLogln("Download meta save error:", task.hash, err)
 		}
 		if tor != nil {
-			for _, f := range tor.Files() {
-				if f.Path() == relPath {
-					f.SetPriority(torrent.PiecePriorityNone)
-					break
-				}
-			}
+			clearDownloadTorrentFilePriority(tor, relPath)
 		}
 		meta = metaSnap
 	} else {
@@ -1504,6 +1499,9 @@ func RemoveDownloadFile(hashHex string, index int) (*DownloadStatus, error) {
 		}
 	}
 
+	// Also stop a pending stream torrent and every storage impl for this hash:
+	// the active task's impl may not be the one in downloadStorages anymore.
+	clearDownloadTorrentFilePriority(downloadTorrentForHash(hashHex), relPath)
 	cleared := clearDownloadFilePieces(hashHex, relPath)
 	if tor := downloadTorrentForHash(hashHex); tor != nil {
 		for _, p := range cleared {
@@ -1560,7 +1558,54 @@ func removeDownloadDirWithRetry(hashHex string) error {
 	return removeDownloadPathWithRetry(hashHex, downloadDirForHash(hashHex), downloadRemoveAllFn, "dir")
 }
 
+// clearDownloadTorrentFilePriority sets a torrent file to PiecePriorityNone so
+// no new piece requests are scheduled for a file that is being removed.
+func clearDownloadTorrentFilePriority(tor *torrent.Torrent, relPath string) {
+	if tor == nil || relPath == "" {
+		return
+	}
+	rel := filepath.ToSlash(relPath)
+	for _, f := range tor.Files() {
+		if filepath.ToSlash(f.Path()) == rel {
+			f.SetPriority(torrent.PiecePriorityNone)
+			break
+		}
+	}
+}
+
+func clearAllDownloadTorrentPriorities(hashHex string) {
+	tor := downloadTorrentForHash(hashHex)
+	if tor == nil {
+		return
+	}
+	for _, f := range tor.Files() {
+		f.SetPriority(torrent.PiecePriorityNone)
+	}
+}
+
+// releaseDownloadRemoveTarget releases anything TorrServer itself may still
+// hold on the path about to be removed: storage handles in every impl for the
+// hash and piece priorities of the live torrent. Retrying os.Remove without
+// this can spin forever on a Windows sharing violation caused by our own handle.
+func releaseDownloadRemoveTarget(hashHex, target, kind string) {
+	rel := ""
+	if kind == "file" {
+		if r, err := filepath.Rel(downloadDirForHash(hashHex), target); err == nil &&
+			r != "." && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+			rel = filepath.ToSlash(r)
+		}
+	}
+	if rel != "" {
+		closeDownloadFileHandles(hashHex, rel)
+		clearDownloadTorrentFilePriority(downloadTorrentForHash(hashHex), rel)
+		return
+	}
+	closeAllDownloadFileHandles(hashHex)
+	clearAllDownloadTorrentPriorities(hashHex)
+}
+
 func removeDownloadPathWithRetry(hashHex, target string, remove func(string) error, kind string) error {
+	releaseDownloadRemoveTarget(hashHex, target, kind)
 	attempts := downloadRemoveAttempts
 	if attempts < 1 {
 		attempts = 1
@@ -1610,6 +1655,10 @@ func scheduleDownloadRemoveRetry(hashHex, target string, remove func(string) err
 		}()
 		deadline := time.Now().Add(timeout)
 		for {
+			if _, err := os.Stat(target); os.IsNotExist(err) {
+				return
+			}
+			releaseDownloadRemoveTarget(hashHex, target, kind)
 			if err := remove(target); err == nil || os.IsNotExist(err) {
 				return
 			}
