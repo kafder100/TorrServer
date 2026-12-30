@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/anacrolix/missinggo/conntrack"
 	"github.com/anacrolix/torrent"
 
 	"server/log"
@@ -47,6 +48,9 @@ type DownloadStatus struct {
 	Total      int64                `json:"total"`
 	Downloaded int64                `json:"downloaded"`
 	Speed      float64              `json:"speed"`
+	Peers      int                  `json:"peers,omitempty"`
+	TotalPeers int                  `json:"total_peers,omitempty"`
+	Seeds      int                  `json:"seeds,omitempty"`
 	Files      []DownloadFileStatus `json:"files"`
 	Path       string               `json:"path,omitempty"`
 	Started    int64                `json:"started,omitempty"`
@@ -111,6 +115,11 @@ func getDownloadClient() (*torrent.Client, error) {
 	cfg.Seed = true
 	cfg.NoUpload = settings.BTsets.DisableUpload
 	cfg.DisableAcceptRateLimiting = true
+	// The main client's ConnTracker is shared mutable state; a separate instance
+	// keeps the download client's connection accounting independent.
+	cfg.ConnTracker = conntrack.NewInstance()
+	cfg.ConnTracker.SetNoMaxEntries()
+	cfg.ConnTracker.Timeout = func(conntrack.Entry) time.Duration { return 0 }
 	cfg.PeerID = utils.PeerIDRandom("-qB4390-")
 	client, err := torrent.NewClient(&cfg)
 	if err != nil {
@@ -792,6 +801,12 @@ func (t *downloadTask) Status() *DownloadStatus {
 		Path:       downloadDirForHash(t.hash),
 		Started:    t.started,
 		Finished:   t.finished,
+	}
+	if t.dlTorrent != nil {
+		stats := t.dlTorrent.Stats()
+		st.Peers = stats.ActivePeers
+		st.TotalPeers = stats.TotalPeers
+		st.Seeds = stats.ConnectedSeeders
 	}
 	st.Files = append([]DownloadFileStatus(nil), t.files...)
 	return st
