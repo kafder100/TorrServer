@@ -340,16 +340,14 @@ func (t *downloadTask) run() {
 		DisplayName: metaSnap.Name,
 		Trackers:    metaSnap.Trackers,
 	}
-	tor, _, err := client.AddTorrentSpec(spec)
+	tor, err := addOwnedDownloadTorrent(client, t.hash, spec)
 	if err != nil {
 		t.fail(err)
 		return
 	}
-	// AddTorrentSpec may return a torrent that a previous task left pending a
-	// deferred drop; this task now owns it, so the drop must not happen.
-	cancelPendingDrop(t.hash, tor)
 	defer func() {
 		t.setDLTorrent(nil)
+		unmarkDownloadTorrentOwned(t.hash, tor)
 		dropDownloadTorrent(t.hash, tor)
 	}()
 
@@ -607,31 +605,121 @@ func (t *downloadTask) getDLTorrent() *torrent.Torrent {
 	return t.dlTorrent
 }
 
-// activeDownloadTorrent returns the download client's torrent for an active
-// full download, so streaming can use its direct-to-disk storage and prioritize
-// pieces around the playback position.
-func activeDownloadTorrent(hashHex string) *torrent.Torrent {
-	hash, ok := hashFromHex(hashHex)
-	if !ok {
-		return nil
-	}
-	downloads.mu.Lock()
-	task := downloads.tasks[hash.HexString()]
-	downloads.mu.Unlock()
-	if task == nil {
-		return nil
-	}
-	return task.getDLTorrent()
-}
-
 // dlStreams tracks active streams reading from the download client's torrents.
 // A finished download task must not drop its torrent while a stream is still
 // reading from it: Drop closes the storage and the reader fails mid-response.
+// owned holds torrents owned by an active download task; pending holds torrents
+// that were dropped while streams were still reading and must be dropped when
+// the last reader releases.
 var dlStreams = struct {
 	mu      sync.Mutex
 	counts  map[string]int
 	pending map[string]*torrent.Torrent
-}{counts: make(map[string]int), pending: make(map[string]*torrent.Torrent)}
+	owned   map[string]*torrent.Torrent
+}{
+	counts:  make(map[string]int),
+	pending: make(map[string]*torrent.Torrent),
+	owned:   make(map[string]*torrent.Torrent),
+}
+
+// addOwnedDownloadTorrent adds the torrent to the download client and marks it
+// as owned by the active download task under the same lock, so a concurrent
+// releaseDownloadStream cannot drop it between AddTorrentSpec and ownership.
+func addOwnedDownloadTorrent(client *torrent.Client, hashHex string, spec *torrent.TorrentSpec) (*torrent.Torrent, error) {
+	dlStreams.mu.Lock()
+	defer dlStreams.mu.Unlock()
+	tor, _, err := client.AddTorrentSpec(spec)
+	if err != nil {
+		return nil, err
+	}
+	dlStreams.owned[hashHex] = tor
+	if dlStreams.pending[hashHex] == tor {
+		delete(dlStreams.pending, hashHex)
+	}
+	return tor, nil
+}
+
+func unmarkDownloadTorrentOwned(hashHex string, tor *torrent.Torrent) {
+	dlStreams.mu.Lock()
+	if dlStreams.owned[hashHex] == tor {
+		delete(dlStreams.owned, hashHex)
+	}
+	dlStreams.mu.Unlock()
+}
+
+// retainActiveDownloadTorrent pins the torrent owned by an active download task
+// for a reader. It returns false when no task owns the hash.
+func retainActiveDownloadTorrent(hashHex string) (*torrent.Torrent, bool) {
+	dlStreams.mu.Lock()
+	defer dlStreams.mu.Unlock()
+	tor := dlStreams.owned[hashHex]
+	if tor == nil {
+		return nil, false
+	}
+	dlStreams.counts[hashHex]++
+	return tor, true
+}
+
+// acquireDownloadTorrentForFile returns the download client's torrent for a file
+// managed by the download system, so preload and streaming read already
+// verified pieces from disk instead of fetching them again through the main
+// client. It returns (nil, nil, nil) when the file is not managed by the
+// download system. The returned release function must be called when done.
+func acquireDownloadTorrentForFile(hashHex string, fileID int, filePath string) (*torrent.Torrent, func(), error) {
+	if tor, ok := retainActiveDownloadTorrent(hashHex); ok {
+		return tor, func() { releaseDownloadStream(hashHex) }, nil
+	}
+	meta, err := LoadDownloadMeta(hashHex)
+	if err != nil || meta == nil || len(meta.InfoBytes) == 0 {
+		return nil, nil, nil
+	}
+	managed := false
+	for _, f := range meta.Files {
+		if f.Id == fileID || f.Path == filePath {
+			managed = true
+			break
+		}
+	}
+	if !managed {
+		return nil, nil, nil
+	}
+	client, err := getDownloadClient()
+	if err != nil {
+		return nil, nil, err
+	}
+	hash, ok := hashFromHex(hashHex)
+	if !ok {
+		return nil, nil, fmt.Errorf("invalid hash %q", hashHex)
+	}
+	spec := &torrent.TorrentSpec{
+		InfoHash:    hash,
+		InfoBytes:   meta.InfoBytes,
+		DisplayName: meta.Name,
+		Trackers:    meta.Trackers,
+	}
+	dlStreams.mu.Lock()
+	tor, _, err := client.AddTorrentSpec(spec)
+	if err != nil {
+		dlStreams.mu.Unlock()
+		return nil, nil, err
+	}
+	if dlStreams.owned[hashHex] != tor {
+		dlStreams.pending[hashHex] = tor
+	}
+	dlStreams.counts[hashHex]++
+	dlStreams.mu.Unlock()
+
+	select {
+	case <-tor.GotInfo():
+	case <-tor.Closed():
+		releaseDownloadStream(hashHex)
+		return nil, nil, errors.New("torrent closed")
+	case <-time.After(10 * time.Second):
+		releaseDownloadStream(hashHex)
+		return nil, nil, errors.New("torrent info timeout")
+	}
+	return tor, func() { releaseDownloadStream(hashHex) }, nil
+}
 
 func retainDownloadStream(hashHex string) {
 	dlStreams.mu.Lock()
@@ -641,18 +729,17 @@ func retainDownloadStream(hashHex string) {
 
 func releaseDownloadStream(hashHex string) {
 	dlStreams.mu.Lock()
+	defer dlStreams.mu.Unlock()
 	if dlStreams.counts[hashHex] > 0 {
 		dlStreams.counts[hashHex]--
 	}
 	if dlStreams.counts[hashHex] > 0 {
-		dlStreams.mu.Unlock()
 		return
 	}
 	delete(dlStreams.counts, hashHex)
 	tor := dlStreams.pending[hashHex]
 	delete(dlStreams.pending, hashHex)
-	dlStreams.mu.Unlock()
-	if tor != nil {
+	if tor != nil && dlStreams.owned[hashHex] != tor {
 		tor.Drop()
 	}
 }
@@ -662,12 +749,11 @@ func dropDownloadTorrent(hashHex string, tor *torrent.Torrent) {
 		return
 	}
 	dlStreams.mu.Lock()
+	defer dlStreams.mu.Unlock()
 	if dlStreams.counts[hashHex] > 0 {
 		dlStreams.pending[hashHex] = tor
-		dlStreams.mu.Unlock()
 		return
 	}
-	dlStreams.mu.Unlock()
 	tor.Drop()
 }
 
@@ -681,9 +767,9 @@ func cancelPendingDrop(hashHex string, tor *torrent.Torrent) {
 
 func forceDropDownloadTorrent(hashHex string) {
 	dlStreams.mu.Lock()
+	defer dlStreams.mu.Unlock()
 	tor := dlStreams.pending[hashHex]
 	delete(dlStreams.pending, hashHex)
-	dlStreams.mu.Unlock()
 	if tor != nil {
 		tor.Drop()
 	}

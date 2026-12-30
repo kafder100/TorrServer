@@ -47,5 +47,12 @@ Modifications made on 2026-12-30:
   torrent's cumulative `BytesReadUsefulData` counter (payload bytes as chunks
   arrive) instead of completed pieces, so the UI and log no longer show 0 between
   piece completions.
+- **Preload through the download client.** Preload for files managed by the download
+  system goes through the download client and `downloadStorage` instead of the main
+  client's RAM cache. Already verified pieces from `pieces.bin` are read from disk and
+  are not fetched again from the swarm. The piece bitmap is validated against the file
+  sizes on disk when the storage opens, and `ReadAt` clears a piece's completion bit
+  when its file is missing or truncated, so missing or damaged pieces are never treated
+  as ready.
 - **Tests.** Unit tests for download path sanitization, download status, Range serving
   from disk, and the direct-to-disk storage.

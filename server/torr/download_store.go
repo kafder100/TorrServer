@@ -237,6 +237,14 @@ func downloadedFileStateFromBitmap(hashHex, relPath string, length int64) (int64
 	if pieceLen <= 0 {
 		return 0, false, false
 	}
+	dest, err := downloadFilePath(hashHex, relPath)
+	if err != nil {
+		return 0, false, true
+	}
+	var size int64
+	if st, err := os.Stat(dest); err == nil {
+		size = st.Size()
+	}
 	start := fi.offset
 	end := fi.offset + length
 	p0 := int(start / pieceLen)
@@ -256,19 +264,19 @@ func downloadedFileStateFromBitmap(hashHex, relPath string, length int64) (int64
 			complete = false
 			continue
 		}
+		// A complete bit is only trusted when the file on disk covers the
+		// piece's end; a truncated or missing file must not report progress.
+		if size < pieceEnd-fi.offset {
+			complete = false
+			continue
+		}
 		downloaded += pieceEnd - pieceStart
 	}
 	if downloaded != length {
 		complete = false
 	}
-	if complete {
-		dest, err := downloadFilePath(hashHex, relPath)
-		if err != nil {
-			return downloaded, false, true
-		}
-		if st, err := os.Stat(dest); err != nil || st.Size() != length {
-			complete = false
-		}
+	if complete && size != length {
+		complete = false
 	}
 	return downloaded, complete, true
 }

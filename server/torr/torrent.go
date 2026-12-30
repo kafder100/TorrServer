@@ -47,6 +47,9 @@ type Torrent struct {
 
 	PreloadSize    int64
 	PreloadedBytes int64
+	// preloadDownload is set while Preload reads through the download client,
+	// whose progress is not reflected in the torrstor cache.
+	preloadDownload bool
 
 	DurationSeconds float64
 	BitRate         string
@@ -261,7 +264,7 @@ func (t *Torrent) progressEvent() {
 		t.BytesReadUsefulData = st.BytesRead.Int64()
 		t.BytesWrittenData = st.BytesWritten.Int64()
 
-		if t.cache != nil {
+		if t.cache != nil && !t.preloadDownload {
 			t.PreloadedBytes = t.cache.GetState().Filled
 		}
 	} else {

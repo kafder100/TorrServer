@@ -94,7 +94,13 @@ func TestDownloadStorageCompletionPersists(t *testing.T) {
 	if c := impl.Piece(info.Piece(0)).Completion(); c.Complete {
 		t.Fatal("fresh storage reported a complete piece")
 	}
-	if err := impl.Piece(info.Piece(0)).MarkComplete(); err != nil {
+	// Write the piece data so the file on disk covers it; the bitmap is
+	// validated against file sizes on reopen.
+	piece0 := impl.Piece(info.Piece(0)).(*downloadPiece)
+	if _, err := piece0.WriteAt([]byte("ABCD"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := piece0.MarkComplete(); err != nil {
 		t.Fatal(err)
 	}
 	if err := impl.Close(); err != nil {
@@ -141,5 +147,87 @@ func TestDownloadStorageReadMissing(t *testing.T) {
 	buf := make([]byte, 4)
 	if n, err := impl.Piece(info.Piece(0)).ReadAt(buf, 0); err != io.EOF || n != 0 {
 		t.Fatalf("ReadAt missing file = %d, %v, want 0, EOF", n, err)
+	}
+}
+
+func TestDownloadStorageClearsMissingFilePieces(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := metainfo.NewHashFromHex(strings.Repeat("12", 20))
+	info := testDownloadInfo()
+	impl, err := newDownloadTorrentImpl(info, hash.HexString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for p := 0; p < info.NumPieces(); p++ {
+		piece := impl.Piece(info.Piece(p)).(*downloadPiece)
+		if _, err := piece.WriteAt(make([]byte, piece.length), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := piece.MarkComplete(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := impl.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	bFull, err := downloadFilePath(hash.HexString(), "Movie/b.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(bFull); err != nil {
+		t.Fatal(err)
+	}
+
+	impl2, err := newDownloadTorrentImpl(info, hash.HexString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer impl2.Close()
+	if c := impl2.Piece(info.Piece(0)).Completion(); !c.Complete {
+		t.Fatal("piece 0 (a.bin only) should stay complete")
+	}
+	if c := impl2.Piece(info.Piece(1)).Completion(); c.Complete {
+		t.Fatal("piece 1 spans the missing b.bin and must be cleared")
+	}
+	if c := impl2.Piece(info.Piece(2)).Completion(); c.Complete {
+		t.Fatal("piece 2 belongs to the missing b.bin and must be cleared")
+	}
+}
+
+func TestDownloadStorageReadMissingClearsCompletion(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := metainfo.NewHashFromHex(strings.Repeat("34", 20))
+	info := testDownloadInfo()
+	impl, err := newDownloadTorrentImpl(info, hash.HexString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer impl.Close()
+	piece := impl.Piece(info.Piece(0)).(*downloadPiece)
+	if _, err := piece.WriteAt([]byte("ABCD"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := piece.MarkComplete(); err != nil {
+		t.Fatal(err)
+	}
+	// Close releases the cached file handle so the file can be removed on
+	// Windows; the storage stays usable and reopens files on demand.
+	if err := impl.Close(); err != nil {
+		t.Fatal(err)
+	}
+	aFull, err := downloadFilePath(hash.HexString(), "Movie/a.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(aFull); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4)
+	if n, err := piece.ReadAt(buf, 0); err != io.EOF || n != 0 {
+		t.Fatalf("ReadAt after file removal = %d, %v, want 0, EOF", n, err)
+	}
+	if c := piece.Completion(); c.Complete {
+		t.Fatal("ReadAt on a missing file must clear the piece completion bit")
 	}
 }

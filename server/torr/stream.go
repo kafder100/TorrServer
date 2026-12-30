@@ -110,10 +110,16 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 		return nil
 	}
 
-	// While a full download is active, stream through the download client: its
-	// direct-to-disk storage already holds the downloaded pieces, and the reader
-	// prioritizes the pieces around the playback position.
-	if dlTor := activeDownloadTorrent(t.Hash().HexString()); dlTor != nil {
+	// While a full download is active or a file is managed by the download
+	// system, stream through the download client: its direct-to-disk storage
+	// already holds the verified pieces, and the reader prioritizes the pieces
+	// around the playback position.
+	hashHex := t.Hash().HexString()
+	dlTor, release, err := acquireDownloadTorrentForFile(hashHex, fileID, file.Path())
+	if err != nil {
+		log.Printf("Download stream acquire failed for %s/%d: %v", hashHex, fileID, err)
+	}
+	if dlTor != nil {
 		var dlFile *torrent.File
 		for _, f := range dlTor.Files() {
 			if f.Path() == file.Path() {
@@ -122,17 +128,16 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 			}
 		}
 		if dlFile != nil {
-			hashHex := t.Hash().HexString()
 			watchDownloadFile(hashHex, dlFile)
 			reader := dlFile.NewReader()
 			if reader == nil {
 				unwatchDownloadFile(hashHex, dlFile)
+				release()
 			} else {
 				// Deferred in reverse order of execution: reader.Close and
-				// unwatchDownloadFile must finish before releaseDownloadStream,
-				// which may drop the torrent.
-				retainDownloadStream(hashHex)
-				defer releaseDownloadStream(hashHex)
+				// unwatchDownloadFile must finish before release, which may
+				// drop the torrent.
+				defer release()
 				defer unwatchDownloadFile(hashHex, dlFile)
 				defer reader.Close()
 				reader.SetReadahead(16 << 20)
@@ -142,6 +147,8 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 				t.serveStream(file, req, resp, streamID, &ctxReader{ctx: req.Context(), r: reader})
 				return nil
 			}
+		} else {
+			release()
 		}
 	}
 

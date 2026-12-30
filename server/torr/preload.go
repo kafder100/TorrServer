@@ -5,6 +5,7 @@ import (
 	"io"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"server/ffprobe"
@@ -51,6 +52,7 @@ func (t *Torrent) Preload(index int, size int64) {
 		if t.Stat == state.TorrentPreload {
 			t.Stat = state.TorrentWorking
 		}
+		t.preloadDownload = false
 		t.muTorrent.Unlock()
 		// Очистка по окончании прелоада
 		t.BitRate = ""
@@ -60,6 +62,29 @@ func (t *Torrent) Preload(index int, size int64) {
 	file := t.findFileIndex(torrent, index)
 	if file == nil {
 		file = torrent.Files()[0]
+	}
+
+	// Files managed by the download system are read through the download
+	// client: its storage already holds the verified pieces on disk, so preload
+	// does not fetch them again through the main client's RAM cache.
+	useDownload := false
+	hashHex := t.Hash().HexString()
+	if dlTor, release, err := acquireDownloadTorrentForFile(hashHex, index, file.Path()); err != nil {
+		log.TLogln("Preload download acquire error:", hashHex, err)
+	} else if dlTor != nil {
+		if dlFile := t.findFileIndex(dlTor, index); dlFile != nil {
+			torrent = dlTor
+			file = dlFile
+			useDownload = true
+			defer release()
+		} else {
+			release()
+		}
+	}
+	if useDownload {
+		t.muTorrent.Lock()
+		t.preloadDownload = true
+		t.muTorrent.Unlock()
 	}
 
 	if size > file.Length() {
@@ -79,26 +104,71 @@ func (t *Torrent) Preload(index int, size int64) {
 	logStopChan := make(chan struct{})
 	defer close(logStopChan) // Ensure logging stops when function returns
 
+	// The download client writes straight to disk, so its progress is counted
+	// from the bytes read here instead of the torrstor cache.
+	var preloadedBytes atomic.Int64
+
 	// Запуск лога в отдельном потоке
 	go func(stopChan <-chan struct{}) {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
+
+		var lastBytes int64
+		var lastTime time.Time
+		haveLast := false
 
 		for {
 			select {
 			case <-ticker.C:
 				t.muTorrent.Lock()
 				stat := t.Stat
+				preloadDownload := t.preloadDownload
+				preloaded := t.PreloadedBytes
+				preloadSize := t.PreloadSize
+				downloadSpeed := t.DownloadSpeed
 				t.muTorrent.Unlock()
 
 				if stat != state.TorrentPreload {
 					return
 				}
+				if preloadDownload {
+					preloaded = preloadedBytes.Load()
+					t.muTorrent.Lock()
+					t.PreloadedBytes = preloaded
+					t.muTorrent.Unlock()
+				}
 				st := torrent.Stats()
+				speed := downloadSpeed
+				if preloadDownload {
+					// The download client writes straight to disk, so the main
+					// client's DownloadSpeed stays at zero; derive the speed from
+					// the download client's received payload bytes instead.
+					cur := st.BytesReadUsefulData.Int64()
+					now := time.Now()
+					if !haveLast {
+						lastBytes = cur
+						lastTime = now
+						haveLast = true
+						speed = 0
+					} else {
+						elapsed := now.Sub(lastTime).Seconds()
+						delta := cur - lastBytes
+						if delta < 0 {
+							delta = 0
+						}
+						if elapsed > 0 {
+							speed = float64(delta) / elapsed
+						} else {
+							speed = 0
+						}
+						lastBytes = cur
+						lastTime = now
+					}
+				}
 				statStr := fmt.Sprint(file.Torrent().InfoHash().HexString(), " ",
-					utils2.Format(float64(t.PreloadedBytes)), " / ",
-					utils2.Format(float64(t.PreloadSize)), " Speed: ",
-					utils2.Format(t.DownloadSpeed), " Peers: ",
+					utils2.Format(float64(preloaded)), " / ",
+					utils2.Format(float64(preloadSize)), " Speed: ",
+					utils2.Format(speed), " Peers: ",
 					st.ActivePeers, " / ",
 					st.TotalPeers, " [ Seeds: ",
 					st.ConnectedSeeders, " ]")
@@ -141,7 +211,11 @@ func (t *Torrent) Preload(index int, size int64) {
 	}
 	defer readerStart.Close()
 
-	readerStart.SetResponsive()
+	// The download client serves verified pieces from disk; responsive mode
+	// would return unverified chunks, so it is only used on the main client.
+	if !useDownload {
+		readerStart.SetResponsive()
+	}
 	readerStart.SetReadahead(0)
 	readerStartEnd := size - startend
 
@@ -183,7 +257,9 @@ func (t *Torrent) Preload(index int, size int64) {
 			}
 			defer readerEnd.Close() // Ensure reader is always closed
 
-			readerEnd.SetResponsive()
+			if !useDownload {
+				readerEnd.SetResponsive()
+			}
 			readerEnd.SetReadahead(0)
 
 			_, err := readerEnd.Seek(readerEndStart, io.SeekStart)
@@ -205,6 +281,7 @@ func (t *Torrent) Preload(index int, size int64) {
 					break
 				}
 				offset += int64(n)
+				preloadedBytes.Add(int64(n))
 
 				// Check if we should continue
 				t.muTorrent.Lock()
@@ -247,6 +324,7 @@ func (t *Torrent) Preload(index int, size int64) {
 			break
 		}
 		offset += int64(n)
+		preloadedBytes.Add(int64(n))
 
 		if readahead > 0 && readerStartEnd-(offset+int64(len(tmp))) < readahead {
 			readahead = 0

@@ -14,6 +14,7 @@ func resetDLStreams() {
 	pending := dlStreams.pending
 	dlStreams.counts = make(map[string]int)
 	dlStreams.pending = make(map[string]*torrent.Torrent)
+	dlStreams.owned = make(map[string]*torrent.Torrent)
 	dlStreams.mu.Unlock()
 	for _, tor := range pending {
 		if tor != nil {
@@ -163,4 +164,122 @@ func TestForceDropDownloadTorrent(t *testing.T) {
 		t.Fatal("forceDropDownloadTorrent should drop the torrent immediately")
 	}
 	releaseDownloadStream(hash)
+}
+
+func TestDownloadStreamOwnedTorrentNotDropped(t *testing.T) {
+	resetDLStreams()
+	t.Cleanup(resetDLStreams)
+
+	tor, hash := newTestTorrent(t)
+	dlStreams.mu.Lock()
+	dlStreams.owned[hash] = tor
+	dlStreams.mu.Unlock()
+
+	got, release, err := acquireDownloadTorrentForFile(hash, 1, "stream-probe")
+	if err != nil || got != tor || release == nil {
+		t.Fatalf("acquireDownloadTorrentForFile = %v, release=%v, %v, want owned torrent", got, release != nil, err)
+	}
+	dropDownloadTorrent(hash, tor)
+	if dlStreams.pending[hash] != tor {
+		t.Fatal("dropDownloadTorrent should defer the drop while a stream is active")
+	}
+	release()
+	if torrentClosed(tor) {
+		t.Fatal("an owned torrent must not be dropped on release")
+	}
+	if _, ok := dlStreams.pending[hash]; ok {
+		t.Fatal("pending entry should be cleared on release")
+	}
+
+	unmarkDownloadTorrentOwned(hash, tor)
+	dropDownloadTorrent(hash, tor)
+	select {
+	case <-tor.Closed():
+	case <-time.After(5 * time.Second):
+		t.Fatal("torrent should be dropped after ownership is removed")
+	}
+}
+
+func TestAcquireDownloadTorrentForFile(t *testing.T) {
+	resetDLStreams()
+	t.Cleanup(resetDLStreams)
+	setupDownloadTestDir(t)
+	initTestGlobals(t)
+
+	bt := NewBTS()
+	cfg := torrent.NewDefaultClientConfig()
+	cfg.ListenPort = 0
+	cfg.NoDHT = true
+	cfg.DisableUTP = true
+	cfg.DisableIPv6 = true
+	cfg.NoDefaultPortForwarding = true
+	cl, err := torrent.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bt.config = cfg
+	bt.client = cl
+	oldBts := bts
+	InitApiHelper(bt)
+	t.Cleanup(func() {
+		closeDownloadClient()
+		cl.Close()
+		bts = oldBts
+	})
+
+	info := testDownloadInfo()
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashHex := metainfo.MetaInfo{InfoBytes: infoBytes}.HashInfoBytes().HexString()
+	meta := &DownloadMeta{
+		Hash:      hashHex,
+		Name:      "Movie",
+		Created:   1,
+		InfoBytes: infoBytes,
+		Files: []DownloadFileMeta{
+			{Id: 1, Path: "Movie/a.bin", Length: 6},
+			{Id: 2, Path: "Movie/b.bin", Length: 6},
+		},
+	}
+	if err := saveDownloadMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+
+	// A file that is not in the download metadata is not managed by the
+	// download system.
+	if tor, release, err := acquireDownloadTorrentForFile(hashHex, 99, "Movie/other.bin"); err != nil || tor != nil || release != nil {
+		t.Fatalf("unmanaged file: tor=%v release=%v err=%v, want nil/nil/nil", tor, release != nil, err)
+	}
+
+	tor, release, err := acquireDownloadTorrentForFile(hashHex, 1, "Movie/a.bin")
+	if err != nil {
+		t.Fatalf("acquireDownloadTorrentForFile: %v", err)
+	}
+	if tor == nil || release == nil {
+		t.Fatal("acquireDownloadTorrentForFile returned no torrent for a managed file")
+	}
+	found := false
+	for _, f := range tor.Files() {
+		if f.Path() == "Movie/a.bin" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("acquired torrent does not contain Movie/a.bin")
+	}
+	dlStreams.mu.Lock()
+	pending := dlStreams.pending[hashHex]
+	dlStreams.mu.Unlock()
+	if pending != tor {
+		t.Fatal("acquired torrent should be pending until released")
+	}
+	release()
+	select {
+	case <-tor.Closed():
+	case <-time.After(5 * time.Second):
+		t.Fatal("released torrent should be dropped")
+	}
 }

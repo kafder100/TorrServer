@@ -69,7 +69,42 @@ func newDownloadTorrentImpl(info *metainfo.Info, hash string) (*downloadTorrentI
 	if data, err := os.ReadFile(impl.piecesPath()); err == nil && len(data) == len(impl.pieces) {
 		copy(impl.pieces, data)
 	}
+	impl.clearMissingFilePieces(info)
 	return impl, nil
+}
+
+// clearMissingFilePieces drops completion bits for pieces that extend past the
+// end of a file on disk. A file can be deleted or truncated between runs while
+// pieces.bin still marks its pieces complete; trusting those bits would make
+// the reader loop on EOF instead of re-fetching the data.
+func (t *downloadTorrentImpl) clearMissingFilePieces(info *metainfo.Info) {
+	pieceLength := info.PieceLength
+	if pieceLength <= 0 {
+		return
+	}
+	for i := range t.files {
+		sf := &t.files[i]
+		var size int64
+		if st, err := os.Stat(sf.full); err == nil {
+			size = st.Size()
+		}
+		if size < 0 {
+			size = 0
+		}
+		if size >= sf.length {
+			continue
+		}
+		start := sf.offset + size
+		end := sf.offset + sf.length
+		if end <= start {
+			continue
+		}
+		p0 := int(start / pieceLength)
+		p1 := int((end - 1) / pieceLength)
+		for p := p0; p <= p1; p++ {
+			t.setPieceComplete(p, false)
+		}
+	}
 }
 
 func (t *downloadTorrentImpl) piecesPath() string {
@@ -251,14 +286,20 @@ func (p *downloadPiece) ReadAt(b []byte, off int64) (int, error) {
 		}
 		f, err := t.getFile(sf, false)
 		if err != nil {
+			t.setPieceComplete(p.index, false)
 			return read, io.EOF
 		}
 		dst := b[readStart-abs : readEnd-abs]
 		n, err := f.ReadAt(dst, readStart-fileStart)
 		read += n
-		if err != nil {
+		if err != nil || n < len(dst) {
+			t.setPieceComplete(p.index, false)
 			return read, io.EOF
 		}
+	}
+	if int64(read) < want {
+		t.setPieceComplete(p.index, false)
+		return read, io.EOF
 	}
 	if int64(read) < int64(len(b)) {
 		return read, io.EOF
