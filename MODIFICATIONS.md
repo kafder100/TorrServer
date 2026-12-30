@@ -34,5 +34,14 @@ Modifications made on 2026-12-30:
 - **Web UI.** Per-file and whole-torrent download buttons in the torrent details
   (All files and Playlist tabs), download progress, cancel button, and a
   `DownloadPath` field in Settings. Translations added for all bundled locales.
+- **Stream survives download task end.** A finished, canceled, or failed download task
+  no longer drops its torrent while a stream is still reading from it: the torrent is
+  dropped only when the last active stream releases it, so the HTTP response is not cut
+  off mid-file. Removing a download still force-drops the torrent so its files can be
+  deleted.
+- **No responsive mode in streaming.** Streaming no longer enables the torrent reader's
+  responsive mode, which returned chunks before the piece SHA1 was verified; a corrupt
+  piece from a bad peer could reach the player as a decode error. Streaming now waits
+  for verified pieces. The `ResponsiveMode` setting remains for other paths.
 - **Tests.** Unit tests for download path sanitization, download status, Range serving
   from disk, and the direct-to-disk storage.

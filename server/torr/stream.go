@@ -122,17 +122,23 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 			}
 		}
 		if dlFile != nil {
-			watchDownloadFile(t.Hash().HexString(), dlFile)
+			hashHex := t.Hash().HexString()
+			watchDownloadFile(hashHex, dlFile)
 			reader := dlFile.NewReader()
 			if reader == nil {
-				unwatchDownloadFile(t.Hash().HexString(), dlFile)
+				unwatchDownloadFile(hashHex, dlFile)
 			} else {
-				defer unwatchDownloadFile(t.Hash().HexString(), dlFile)
+				// Deferred in reverse order of execution: reader.Close and
+				// unwatchDownloadFile must finish before releaseDownloadStream,
+				// which may drop the torrent.
+				retainDownloadStream(hashHex)
+				defer releaseDownloadStream(hashHex)
+				defer unwatchDownloadFile(hashHex, dlFile)
 				defer reader.Close()
 				reader.SetReadahead(16 << 20)
-				if sets.BTsets.ResponsiveMode {
-					reader.SetResponsive()
-				}
+				// Responsive mode returns chunks before the piece SHA1 is
+				// verified, so a corrupt piece from a bad peer reaches the
+				// player as a decode error; streaming waits for verified pieces.
 				t.serveStream(file, req, resp, streamID, &ctxReader{ctx: req.Context(), r: reader})
 				return nil
 			}
@@ -153,9 +159,9 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 	// connection on every seek), otherwise the reader outlives the request
 	reader.SetContext(req.Context())
 
-	if sets.BTsets.ResponsiveMode {
-		reader.SetResponsive()
-	}
+	// Responsive mode returns chunks before the piece SHA1 is verified, so a
+	// corrupt piece from a bad peer reaches the player as a decode error;
+	// streaming waits for verified pieces.
 	t.serveStream(file, req, resp, streamID, reader)
 	return nil
 }

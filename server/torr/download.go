@@ -345,9 +345,12 @@ func (t *downloadTask) run() {
 		t.fail(err)
 		return
 	}
+	// AddTorrentSpec may return a torrent that a previous task left pending a
+	// deferred drop; this task now owns it, so the drop must not happen.
+	cancelPendingDrop(t.hash, tor)
 	defer func() {
 		t.setDLTorrent(nil)
-		tor.Drop()
+		dropDownloadTorrent(t.hash, tor)
 	}()
 
 	select {
@@ -619,6 +622,71 @@ func activeDownloadTorrent(hashHex string) *torrent.Torrent {
 		return nil
 	}
 	return task.getDLTorrent()
+}
+
+// dlStreams tracks active streams reading from the download client's torrents.
+// A finished download task must not drop its torrent while a stream is still
+// reading from it: Drop closes the storage and the reader fails mid-response.
+var dlStreams = struct {
+	mu      sync.Mutex
+	counts  map[string]int
+	pending map[string]*torrent.Torrent
+}{counts: make(map[string]int), pending: make(map[string]*torrent.Torrent)}
+
+func retainDownloadStream(hashHex string) {
+	dlStreams.mu.Lock()
+	dlStreams.counts[hashHex]++
+	dlStreams.mu.Unlock()
+}
+
+func releaseDownloadStream(hashHex string) {
+	dlStreams.mu.Lock()
+	if dlStreams.counts[hashHex] > 0 {
+		dlStreams.counts[hashHex]--
+	}
+	if dlStreams.counts[hashHex] > 0 {
+		dlStreams.mu.Unlock()
+		return
+	}
+	delete(dlStreams.counts, hashHex)
+	tor := dlStreams.pending[hashHex]
+	delete(dlStreams.pending, hashHex)
+	dlStreams.mu.Unlock()
+	if tor != nil {
+		tor.Drop()
+	}
+}
+
+func dropDownloadTorrent(hashHex string, tor *torrent.Torrent) {
+	if tor == nil {
+		return
+	}
+	dlStreams.mu.Lock()
+	if dlStreams.counts[hashHex] > 0 {
+		dlStreams.pending[hashHex] = tor
+		dlStreams.mu.Unlock()
+		return
+	}
+	dlStreams.mu.Unlock()
+	tor.Drop()
+}
+
+func cancelPendingDrop(hashHex string, tor *torrent.Torrent) {
+	dlStreams.mu.Lock()
+	if dlStreams.pending[hashHex] == tor {
+		delete(dlStreams.pending, hashHex)
+	}
+	dlStreams.mu.Unlock()
+}
+
+func forceDropDownloadTorrent(hashHex string) {
+	dlStreams.mu.Lock()
+	tor := dlStreams.pending[hashHex]
+	delete(dlStreams.pending, hashHex)
+	dlStreams.mu.Unlock()
+	if tor != nil {
+		tor.Drop()
+	}
 }
 
 var watchedFiles = struct {
@@ -927,5 +995,8 @@ func RemoveDownload(hashHex string) error {
 		case <-time.After(10 * time.Second):
 		}
 	}
+	// A stream may still hold the torrent pending a deferred drop; drop it now
+	// so the storage releases the files before they are removed (Windows locks).
+	forceDropDownloadTorrent(hashHex)
 	return os.RemoveAll(downloadDirForHash(hashHex))
 }
