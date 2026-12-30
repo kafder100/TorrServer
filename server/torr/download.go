@@ -108,8 +108,8 @@ func getDownloadClient() (*torrent.Client, error) {
 	cfg.ListenPort = 0
 	cfg.NoDefaultPortForwarding = true
 	cfg.LocalServiceDiscovery = nil
-	cfg.Seed = false
-	cfg.NoUpload = true
+	cfg.Seed = true
+	cfg.NoUpload = settings.BTsets.DisableUpload
 	cfg.DisableAcceptRateLimiting = true
 	cfg.PeerID = utils.PeerIDRandom("-qB4390-")
 	client, err := torrent.NewClient(&cfg)
