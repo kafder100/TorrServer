@@ -18,8 +18,14 @@ Modifications made on 2026-12-30:
   Verified piece completion is persisted so interrupted downloads can be resumed.
 - **Playback during download.** When a file is played while its download is active,
   streaming goes through the same download client and its on-disk storage. The reader
-  prioritizes pieces around the playback position (readahead), already downloaded
-  pieces are served from disk, and the full download continues after the player closes.
+  prioritizes pieces around the playback position (readahead), the whole file being
+  watched is raised to high priority over other files, already downloaded pieces are
+  served from disk, and the full download continues after the player closes.
+- **Parallel downloads.** Selecting several files (for example episodes 1 and 10)
+  adds them to the active download task; their pieces are downloaded concurrently at
+  full speed. Metadata is merged so previously downloaded files stay available.
+- **Download progress log.** The server logs progress once per second in its own
+  format: `Download: <hash> <downloaded> / <total> (<percent>%) Speed: ... Peers: ... [ Seeds: ... ]`.
 - **Serving downloaded files.** `/play/:hash/:id` and `/stream?...&play` serve a fully
   downloaded file from disk with HTTP Range support, including after the torrent is
   dropped or the server is restarted and without any peers.

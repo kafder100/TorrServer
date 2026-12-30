@@ -131,6 +131,36 @@ func TestDownloadedFileStateAndStatusFromMeta(t *testing.T) {
 	}
 }
 
+func TestMergeDownloadFiles(t *testing.T) {
+	existing := []DownloadFileMeta{
+		{Id: 1, Path: "Movie/a.mkv", Length: 10},
+		{Id: 2, Path: "Movie/b.mkv", Length: 20},
+	}
+	added := []DownloadFileMeta{
+		{Id: 2, Path: "Movie/b.mkv", Length: 20},
+		{Id: 3, Path: "Movie/c.mkv", Length: 30},
+		{Id: 1, Path: "Movie/a.mkv", Length: 10},
+		{Id: 3, Path: "Movie/c.mkv", Length: 30},
+	}
+	merged := mergeDownloadFiles(existing, added)
+	if len(merged) != 3 {
+		t.Fatalf("merged %d files, want 3: %+v", len(merged), merged)
+	}
+	want := []DownloadFileMeta{
+		{Id: 1, Path: "Movie/a.mkv", Length: 10},
+		{Id: 2, Path: "Movie/b.mkv", Length: 20},
+		{Id: 3, Path: "Movie/c.mkv", Length: 30},
+	}
+	for i := range want {
+		if merged[i] != want[i] {
+			t.Fatalf("merged[%d] = %+v, want %+v", i, merged[i], want[i])
+		}
+	}
+	if got := mergeDownloadFiles(nil, added); len(got) != 3 {
+		t.Fatalf("merge with empty existing = %d files, want 3", len(got))
+	}
+}
+
 func TestServeDownloadedFileRange(t *testing.T) {
 	setupDownloadTestDir(t)
 	hash := strings.Repeat("ab", 20)

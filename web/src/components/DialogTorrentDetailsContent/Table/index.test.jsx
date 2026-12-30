@@ -120,6 +120,39 @@ test.each(['desktop', 'mobile'])('%s HLS still uses the shared native HLS player
   expect(global.fetch).not.toHaveBeenCalled()
 })
 
+test.each(['desktop', 'mobile'])(
+  '%s shows progress for every file in an active multi-file download even at 0%%',
+  async name => {
+    const status = {
+      state: 'downloading',
+      downloaded: 0,
+      total: 200,
+      files: [
+        { id: 17, downloaded: 0, length: 100 },
+        { id: 18, downloaded: 0, length: 100 },
+      ],
+    }
+    axios.get.mockResolvedValue({ data: status })
+    await act(async () => {
+      ReactDOM.render(
+        <Table
+          hash='sample-hash'
+          playableFileList={[
+            { id: 17, path: 'Sample.mp4', length: 100 },
+            { id: 18, path: 'Sample2.mp4', length: 100 },
+          ]}
+          viewedFileList={[]}
+        />,
+        container,
+      )
+      await Promise.resolve()
+    })
+    const root = layout(name)
+    expect(button(root, 'DownloadToServer')).toBeUndefined()
+    expect(root.querySelectorAll('[title="Downloading: 0%"]').length).toBe(2)
+  },
+)
+
 test.each(['desktop', 'mobile'])('%s unsupported media retains Open/Copy/VLC fallback', name => {
   HTMLMediaElement.prototype.canPlayType.mockReturnValue('')
   localStorage.setItem('isVlcUsed', 'true')

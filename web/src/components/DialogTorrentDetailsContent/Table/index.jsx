@@ -88,7 +88,7 @@ const Table = memo(
           </span>
         )
       }
-      if (fileState && fileState.downloaded > 0 && isDownloading) {
+      if (fileState && isDownloading) {
         const percent =
           fileState.length > 0 ? Math.min(100, Math.round((fileState.downloaded / fileState.length) * 100)) : 0
         return (

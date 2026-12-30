@@ -122,12 +122,17 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 			}
 		}
 		if dlFile != nil {
-			if reader := dlFile.NewReader(); reader != nil {
+			watchDownloadFile(t.Hash().HexString(), dlFile)
+			reader := dlFile.NewReader()
+			if reader == nil {
+				unwatchDownloadFile(t.Hash().HexString(), dlFile)
+			} else {
+				defer unwatchDownloadFile(t.Hash().HexString(), dlFile)
+				defer reader.Close()
 				reader.SetReadahead(16 << 20)
 				if sets.BTsets.ResponsiveMode {
 					reader.SetResponsive()
 				}
-				defer reader.Close()
 				t.serveStream(file, req, resp, streamID, &ctxReader{ctx: req.Context(), r: reader})
 				return nil
 			}

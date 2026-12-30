@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"server/settings"
 	"server/torr/state"
 	"server/torr/utils"
+	utils2 "server/utils"
 )
 
 type DownloadState string
@@ -58,7 +60,8 @@ type downloadTask struct {
 	title      string
 	meta       *DownloadMeta
 	dlTorrent  *torrent.Torrent
-	fileIDs    map[int]bool // nil = all files
+	allFiles   []DownloadFileMeta // full torrent file list
+	fileIDs    map[int]bool       // nil = all files
 	state      DownloadState
 	errMsg     string
 	files      []DownloadFileStatus
@@ -127,7 +130,9 @@ func closeDownloadClient() {
 }
 
 // StartDownload downloads one file (index > 0) or the whole torrent (index <= 0)
-// to the download directory. It returns immediately; progress is reported by
+// to the download directory. If a download for the same hash is already active,
+// the requested file (or all files) is added to that task so several files are
+// downloaded in parallel. It returns immediately; progress is reported by
 // GetDownloadStatus / ListDownloads.
 func StartDownload(hashHex string, index int) (*DownloadStatus, error) {
 	hash, ok := hashFromHex(hashHex)
@@ -136,108 +141,152 @@ func StartDownload(hashHex string, index int) (*DownloadStatus, error) {
 	}
 	hashHex = hash.HexString()
 
-	downloads.mu.Lock()
-	if task, ok := downloads.tasks[hashHex]; ok {
+	for {
+		downloads.mu.Lock()
+		task, ok := downloads.tasks[hashHex]
 		downloads.mu.Unlock()
-		return task.Status(), nil
-	}
-	downloads.mu.Unlock()
-
-	tor := GetTorrent(hashHex)
-	if tor != nil && tor.Stat == state.TorrentInDB && tor.TorrentSpec != nil {
-		if t2, err := AddTorrent(tor.TorrentSpec, tor.Title, tor.Poster, tor.Data, tor.Category); err == nil {
-			tor = t2
-		}
-	}
-	if tor == nil {
-		tor = AddTorrentFromDownloadMeta(hashHex)
-	}
-	if tor == nil {
-		return nil, errors.New("torrent not found")
-	}
-	if !tor.GotInfo() {
-		return nil, errors.New("torrent connection timeout")
-	}
-
-	st := tor.Status()
-	if len(st.FileStats) == 0 {
-		return nil, errors.New("torrent has no files")
-	}
-	var targetIDs map[int]bool
-	if index > 0 {
-		found := false
-		for _, f := range st.FileStats {
-			if f.Id == index {
-				found = true
-				break
+		if ok {
+			added, err := task.addTarget(index)
+			if err != nil {
+				return nil, err
 			}
-		}
-		if !found {
-			return nil, fmt.Errorf("file with id %v not found", index)
-		}
-		targetIDs = map[int]bool{index: true}
-	}
-
-	started := time.Now().Unix()
-	meta := &DownloadMeta{
-		Hash:     hashHex,
-		Name:     tor.Name(),
-		Title:    tor.Title,
-		Poster:   tor.Poster,
-		Category: tor.Category,
-		Created:  started,
-	}
-	if tor.TorrentSpec != nil {
-		meta.Trackers = tor.TorrentSpec.Trackers
-		meta.InfoBytes = tor.TorrentSpec.InfoBytes
-	}
-	if len(meta.InfoBytes) == 0 && tor.Torrent != nil && tor.Torrent.Info() != nil {
-		meta.InfoBytes = tor.Torrent.Metainfo().InfoBytes
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	task := &downloadTask{
-		hash:    hashHex,
-		name:    meta.Name,
-		title:   meta.Title,
-		meta:    meta,
-		fileIDs: targetIDs,
-		state:   DownloadQueued,
-		started: started,
-		ctx:     ctx,
-		cancel:  cancel,
-		done:    make(chan struct{}),
-	}
-	for _, f := range st.FileStats {
-		if targetIDs != nil && !targetIDs[f.Id] {
+			if added {
+				return task.Status(), nil
+			}
+			// The task is finishing or finished: wait for its torrent to be
+			// dropped, then start a fresh task.
+			select {
+			case <-task.done:
+			case <-time.After(10 * time.Second):
+			}
+			downloads.mu.Lock()
+			if downloads.tasks[hashHex] == task {
+				delete(downloads.tasks, hashHex)
+			}
+			downloads.mu.Unlock()
 			continue
 		}
-		task.files = append(task.files, DownloadFileStatus{
-			Id:     f.Id,
-			Path:   f.Path,
-			Length: f.Length,
-		})
-		task.total += f.Length
-		meta.Files = append(meta.Files, DownloadFileMeta{Id: f.Id, Path: f.Path, Length: f.Length})
-	}
-	for i := range task.files {
-		dl, complete := downloadedFileState(hashHex, task.files[i].Path, task.files[i].Length)
-		task.files[i].Downloaded = dl
-		task.files[i].Complete = complete
-		task.downloaded += dl
-	}
 
-	downloads.mu.Lock()
-	if existing, ok := downloads.tasks[hashHex]; ok {
+		tor := GetTorrent(hashHex)
+		if tor != nil && tor.Stat == state.TorrentInDB && tor.TorrentSpec != nil {
+			if t2, err := AddTorrent(tor.TorrentSpec, tor.Title, tor.Poster, tor.Data, tor.Category); err == nil {
+				tor = t2
+			}
+		}
+		if tor == nil {
+			tor = AddTorrentFromDownloadMeta(hashHex)
+		}
+		if tor == nil {
+			return nil, errors.New("torrent not found")
+		}
+		if !tor.GotInfo() {
+			return nil, errors.New("torrent connection timeout")
+		}
+
+		st := tor.Status()
+		if len(st.FileStats) == 0 {
+			return nil, errors.New("torrent has no files")
+		}
+		allFiles := make([]DownloadFileMeta, 0, len(st.FileStats))
+		for _, f := range st.FileStats {
+			allFiles = append(allFiles, DownloadFileMeta{Id: f.Id, Path: f.Path, Length: f.Length})
+		}
+		var targetIDs map[int]bool
+		if index > 0 {
+			found := false
+			for _, f := range allFiles {
+				if f.Id == index {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return nil, fmt.Errorf("file with id %v not found", index)
+			}
+			targetIDs = map[int]bool{index: true}
+		}
+
+		started := time.Now().Unix()
+		meta := &DownloadMeta{
+			Hash:     hashHex,
+			Name:     tor.Name(),
+			Title:    tor.Title,
+			Poster:   tor.Poster,
+			Category: tor.Category,
+			Created:  started,
+		}
+		if tor.TorrentSpec != nil {
+			meta.Trackers = tor.TorrentSpec.Trackers
+			meta.InfoBytes = tor.TorrentSpec.InfoBytes
+		}
+		if len(meta.InfoBytes) == 0 && tor.Torrent != nil && tor.Torrent.Info() != nil {
+			meta.InfoBytes = tor.Torrent.Metainfo().InfoBytes
+		}
+
+		var existingFiles []DownloadFileMeta
+		if existing, err := LoadDownloadMeta(hashHex); err == nil && existing != nil {
+			existingFiles = existing.Files
+			if existing.Created > 0 {
+				meta.Created = existing.Created
+			}
+		}
+		// Resume any previously started but incomplete file so the task can
+		// finish with every file in the merged metadata complete.
+		if targetIDs != nil {
+			for _, f := range existingFiles {
+				if _, complete := downloadedFileState(hashHex, f.Path, f.Length); !complete {
+					targetIDs[f.Id] = true
+				}
+			}
+		}
+		var newFiles []DownloadFileMeta
+		for _, f := range allFiles {
+			if targetIDs != nil && !targetIDs[f.Id] {
+				continue
+			}
+			newFiles = append(newFiles, f)
+		}
+		meta.Files = mergeDownloadFiles(existingFiles, newFiles)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		task = &downloadTask{
+			hash:     hashHex,
+			name:     meta.Name,
+			title:    meta.Title,
+			meta:     meta,
+			allFiles: allFiles,
+			fileIDs:  targetIDs,
+			state:    DownloadQueued,
+			started:  meta.Created,
+			ctx:      ctx,
+			cancel:   cancel,
+			done:     make(chan struct{}),
+		}
+		for _, f := range meta.Files {
+			dl, complete := downloadedFileState(hashHex, f.Path, f.Length)
+			task.files = append(task.files, DownloadFileStatus{
+				Id:         f.Id,
+				Path:       f.Path,
+				Length:     f.Length,
+				Downloaded: dl,
+				Complete:   complete,
+			})
+			task.total += f.Length
+			task.downloaded += dl
+		}
+
+		downloads.mu.Lock()
+		if _, ok := downloads.tasks[hashHex]; ok {
+			downloads.mu.Unlock()
+			cancel()
+			continue
+		}
+		downloads.tasks[hashHex] = task
 		downloads.mu.Unlock()
-		cancel()
-		return existing.Status(), nil
-	}
-	downloads.tasks[hashHex] = task
-	downloads.mu.Unlock()
 
-	go task.run()
-	return task.Status(), nil
+		go task.run()
+		return task.Status(), nil
+	}
 }
 
 func (t *downloadTask) run() {
@@ -258,7 +307,10 @@ func (t *downloadTask) run() {
 	defer close(stopSpeed)
 	go t.speedLoop(stopSpeed)
 
-	if err := saveDownloadMeta(t.meta); err != nil {
+	t.mu.Lock()
+	metaSnap := t.metaSnapshotLocked()
+	t.mu.Unlock()
+	if err := saveDownloadMeta(metaSnap); err != nil {
 		t.fail(err)
 		return
 	}
@@ -275,9 +327,9 @@ func (t *downloadTask) run() {
 	}
 	spec := &torrent.TorrentSpec{
 		InfoHash:    hash,
-		InfoBytes:   t.meta.InfoBytes,
-		DisplayName: t.meta.Name,
-		Trackers:    t.meta.Trackers,
+		InfoBytes:   metaSnap.InfoBytes,
+		DisplayName: metaSnap.Name,
+		Trackers:    metaSnap.Trackers,
 	}
 	tor, _, err := client.AddTorrentSpec(spec)
 	if err != nil {
@@ -301,34 +353,42 @@ func (t *downloadTask) run() {
 		t.fail(errors.New("torrent info timeout"))
 		return
 	}
-	t.setDLTorrent(tor)
 
-	torFiles := tor.Files()
-	targets := make([]*torrent.File, len(t.files))
-	for i := range t.files {
-		var file *torrent.File
-		for _, f := range torFiles {
-			if f.Path() == t.files[i].Path {
-				file = f
-				break
+	fileByPath := make(map[string]*torrent.File)
+	for _, f := range tor.Files() {
+		fileByPath[f.Path()] = f
+	}
+
+	// Publish dlTorrent and snapshot the current targets under the same lock so
+	// addTarget either sees dlTorrent or is included in this snapshot.
+	t.mu.Lock()
+	t.dlTorrent = tor
+	fileIDs := t.fileIDs
+	var targets []*torrent.File
+	if fileIDs != nil {
+		for i := range t.files {
+			if !fileIDs[t.files[i].Id] {
+				continue
+			}
+			if f := fileByPath[t.files[i].Path]; f != nil {
+				targets = append(targets, f)
 			}
 		}
-		if file == nil {
-			t.fail(fmt.Errorf("file %q not found in torrent", t.files[i].Path))
-			return
-		}
-		targets[i] = file
 	}
-	if t.fileIDs == nil {
+	t.mu.Unlock()
+
+	if fileIDs == nil {
 		tor.DownloadAll()
 	} else {
 		for _, f := range targets {
 			f.Download()
 		}
 	}
+	reapplyWatchedPriorities(t.hash)
 
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	lastLog := time.Now()
 	for {
 		select {
 		case <-t.ctx.Done():
@@ -339,19 +399,63 @@ func (t *downloadTask) run() {
 			return
 		default:
 		}
-		allComplete := true
-		for i, file := range targets {
-			done := fileDownloaded(file)
-			complete := done >= file.Length()
-			t.setFileProgress(i, done, complete)
+
+		t.mu.Lock()
+		allComplete := len(t.files) > 0
+		for i := range t.files {
+			fs := &t.files[i]
+			isTarget := t.fileIDs == nil || t.fileIDs[fs.Id]
+			var done int64
+			var complete bool
+			var file *torrent.File
+			if isTarget {
+				file = fileByPath[fs.Path]
+			}
+			if file != nil {
+				done = fileDownloaded(file)
+				complete = done >= fs.Length
+			} else {
+				// Not a target of this task (or missing from the torrent):
+				// trust the file on disk.
+				done, complete = downloadedFileState(t.hash, fs.Path, fs.Length)
+			}
+			if done != fs.Downloaded {
+				t.downloaded += done - fs.Downloaded
+				fs.Downloaded = done
+			}
+			fs.Complete = complete
 			if !complete {
 				allComplete = false
 			}
 		}
 		if allComplete {
-			t.finish()
+			t.state = DownloadDone
+			t.finished = time.Now().Unix()
+			t.speed = 0
+			t.mu.Unlock()
+			log.TLogln("Download done:", t.hash)
 			return
 		}
+		downloaded := t.downloaded
+		total := t.total
+		speed := t.speed
+		t.mu.Unlock()
+
+		if time.Since(lastLog) >= time.Second {
+			lastLog = time.Now()
+			stats := tor.Stats()
+			percent := 0.0
+			if total > 0 {
+				percent = float64(downloaded) * 100 / float64(total)
+			}
+			log.TLogln("Download:", t.hash,
+				utils2.Format(float64(downloaded)), "/", utils2.Format(float64(total)),
+				fmt.Sprintf("(%.1f%%)", percent),
+				"Speed:", utils2.Format(speed),
+				"Peers:", stats.ActivePeers, "/", stats.TotalPeers,
+				"[ Seeds:", stats.ConnectedSeeders, "]")
+		}
+
 		select {
 		case <-t.ctx.Done():
 			t.canceled()
@@ -362,6 +466,111 @@ func (t *downloadTask) run() {
 		case <-ticker.C:
 		}
 	}
+}
+
+// addTarget adds a file (index > 0) or all files (index <= 0) to an active
+// download task. It returns false when the task is no longer accepting work.
+func (t *downloadTask) addTarget(index int) (bool, error) {
+	t.mu.Lock()
+	if t.state != DownloadQueued && t.state != DownloadDownloading {
+		t.mu.Unlock()
+		return false, nil
+	}
+
+	var added []DownloadFileMeta
+	var downloadFile *DownloadFileMeta
+	if index <= 0 {
+		t.fileIDs = nil
+		for _, f := range t.allFiles {
+			if !t.hasFileLocked(f.Id) {
+				t.addFileLocked(f)
+				added = append(added, f)
+			}
+		}
+	} else {
+		var target *DownloadFileMeta
+		for i := range t.allFiles {
+			if t.allFiles[i].Id == index {
+				target = &t.allFiles[i]
+				break
+			}
+		}
+		if target == nil {
+			t.mu.Unlock()
+			return false, fmt.Errorf("file with id %v not found", index)
+		}
+		alreadyTarget := t.fileIDs == nil || t.fileIDs[index]
+		if alreadyTarget && t.hasFileLocked(index) {
+			t.mu.Unlock()
+			return true, nil
+		}
+		if !t.hasFileLocked(index) {
+			t.addFileLocked(*target)
+			added = append(added, *target)
+		}
+		if t.fileIDs != nil {
+			t.fileIDs[index] = true
+		}
+		downloadFile = target
+	}
+	tor := t.dlTorrent
+	metaSnap := t.metaSnapshotLocked()
+	t.mu.Unlock()
+
+	if tor != nil {
+		if index <= 0 {
+			tor.DownloadAll()
+		} else if downloadFile != nil {
+			for _, f := range tor.Files() {
+				if f.Path() == downloadFile.Path {
+					f.Download()
+					break
+				}
+			}
+		}
+	}
+	reapplyWatchedPriorities(t.hash)
+	for _, f := range added {
+		log.TLogln("Download add:", t.hash, "file", f.Id, f.Path)
+	}
+	if len(added) > 0 {
+		if err := saveDownloadMeta(metaSnap); err != nil {
+			log.TLogln("Download meta save error:", t.hash, err)
+		}
+	}
+	return true, nil
+}
+
+func (t *downloadTask) hasFileLocked(id int) bool {
+	for i := range t.files {
+		if t.files[i].Id == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *downloadTask) addFileLocked(f DownloadFileMeta) {
+	if t.hasFileLocked(f.Id) {
+		return
+	}
+	dl, complete := downloadedFileState(t.hash, f.Path, f.Length)
+	t.files = append(t.files, DownloadFileStatus{
+		Id:         f.Id,
+		Path:       f.Path,
+		Length:     f.Length,
+		Downloaded: dl,
+		Complete:   complete,
+	})
+	t.meta.Files = append(t.meta.Files, f)
+	t.total += f.Length
+	t.downloaded += dl
+}
+
+func (t *downloadTask) metaSnapshotLocked() *DownloadMeta {
+	cp := *t.meta
+	cp.Files = append([]DownloadFileMeta(nil), t.meta.Files...)
+	return &cp
 }
 
 func fileDownloaded(file *torrent.File) int64 {
@@ -403,13 +612,124 @@ func activeDownloadTorrent(hashHex string) *torrent.Torrent {
 	return task.getDLTorrent()
 }
 
-func (t *downloadTask) setFileProgress(i int, downloaded int64, complete bool) {
+var watchedFiles = struct {
+	mu     sync.Mutex
+	counts map[string]int
+}{counts: make(map[string]int)}
+
+func watchedFileKey(hashHex, path string) string {
+	return hashHex + "/" + path
+}
+
+// watchFileRef increments the watch count for a file and reports whether this
+// is the first reader.
+func watchFileRef(hashHex, path string) bool {
+	key := watchedFileKey(hashHex, path)
+	watchedFiles.mu.Lock()
+	defer watchedFiles.mu.Unlock()
+	watchedFiles.counts[key]++
+	return watchedFiles.counts[key] == 1
+}
+
+// unwatchFileRef decrements the watch count for a file and reports whether the
+// last reader closed.
+func unwatchFileRef(hashHex, path string) bool {
+	key := watchedFileKey(hashHex, path)
+	watchedFiles.mu.Lock()
+	defer watchedFiles.mu.Unlock()
+	if watchedFiles.counts[key] > 0 {
+		watchedFiles.counts[key]--
+	}
+	if watchedFiles.counts[key] > 0 {
+		return false
+	}
+	delete(watchedFiles.counts, key)
+	return true
+}
+
+func watchedPaths(hashHex string) []string {
+	prefix := hashHex + "/"
+	watchedFiles.mu.Lock()
+	defer watchedFiles.mu.Unlock()
+	var paths []string
+	for key, n := range watchedFiles.counts {
+		if n > 0 && strings.HasPrefix(key, prefix) {
+			paths = append(paths, strings.TrimPrefix(key, prefix))
+		}
+	}
+	return paths
+}
+
+// watchDownloadFile raises the priority of a file streamed through the download
+// client and tracks concurrent readers of the same file.
+func watchDownloadFile(hashHex string, file *torrent.File) {
+	watchFileRef(hashHex, file.Path())
+	file.SetPriority(torrent.PiecePriorityHigh)
+}
+
+// unwatchDownloadFile releases one reader's claim on a file. When the last
+// reader closes, the file returns to Normal if it is a target of the active
+// download task, or None otherwise.
+func unwatchDownloadFile(hashHex string, file *torrent.File) {
+	if !unwatchFileRef(hashHex, file.Path()) {
+		return
+	}
+	if downloadFileIsTarget(hashHex, file.Path()) {
+		file.SetPriority(torrent.PiecePriorityNormal)
+	} else {
+		file.SetPriority(torrent.PiecePriorityNone)
+	}
+}
+
+// downloadFileIsTarget reports whether the file is a target of the active
+// download task for the hash.
+func downloadFileIsTarget(hashHex, path string) bool {
+	downloads.mu.Lock()
+	task := downloads.tasks[hashHex]
+	downloads.mu.Unlock()
+	if task == nil {
+		return false
+	}
+	return task.isTargetPath(path)
+}
+
+func (t *downloadTask) isTargetPath(path string) bool {
 	t.mu.Lock()
-	old := t.files[i].Downloaded
-	t.files[i].Downloaded = downloaded
-	t.files[i].Complete = complete
-	t.downloaded += downloaded - old
-	t.mu.Unlock()
+	defer t.mu.Unlock()
+	for i := range t.files {
+		if t.files[i].Path != path {
+			continue
+		}
+		return t.fileIDs == nil || t.fileIDs[t.files[i].Id]
+	}
+	return false
+}
+
+// reapplyWatchedPriorities restores High priority for files that are currently
+// being watched after a download operation reset their priority to Normal.
+func reapplyWatchedPriorities(hashHex string) {
+	paths := watchedPaths(hashHex)
+	if len(paths) == 0 {
+		return
+	}
+	downloads.mu.Lock()
+	task := downloads.tasks[hashHex]
+	downloads.mu.Unlock()
+	if task == nil {
+		return
+	}
+	tor := task.getDLTorrent()
+	if tor == nil {
+		return
+	}
+	for _, f := range tor.Files() {
+		for _, p := range paths {
+			if f.Path() == p {
+				f.SetPriority(torrent.PiecePriorityHigh)
+				break
+			}
+		}
+	}
 }
 
 func (t *downloadTask) speedLoop(stop <-chan struct{}) {
@@ -455,15 +775,6 @@ func (t *downloadTask) canceled() {
 	t.speed = 0
 	t.mu.Unlock()
 	log.TLogln("Download canceled:", t.hash)
-}
-
-func (t *downloadTask) finish() {
-	t.mu.Lock()
-	t.state = DownloadDone
-	t.finished = time.Now().Unix()
-	t.speed = 0
-	t.mu.Unlock()
-	log.TLogln("Download done:", t.hash)
 }
 
 func (t *downloadTask) Status() *DownloadStatus {

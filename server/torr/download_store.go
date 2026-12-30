@@ -35,6 +35,29 @@ type DownloadMeta struct {
 	Created   int64              `json:"created"`
 }
 
+// mergeDownloadFiles merges two file lists, keeping existing entries and
+// appending new ones without duplicates (matched by id or path).
+func mergeDownloadFiles(existing, added []DownloadFileMeta) []DownloadFileMeta {
+	merged := make([]DownloadFileMeta, 0, len(existing)+len(added))
+	ids := make(map[int]bool, len(existing)+len(added))
+	paths := make(map[string]bool, len(existing)+len(added))
+	add := func(f DownloadFileMeta) {
+		if ids[f.Id] || paths[f.Path] {
+			return
+		}
+		ids[f.Id] = true
+		paths[f.Path] = true
+		merged = append(merged, f)
+	}
+	for _, f := range existing {
+		add(f)
+	}
+	for _, f := range added {
+		add(f)
+	}
+	return merged
+}
+
 func downloadDirForHash(hashHex string) string {
 	return filepath.Join(settings.DownloadDir(), hashHex)
 }
