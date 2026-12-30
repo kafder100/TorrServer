@@ -45,6 +45,7 @@ func (t *Torrent) Preload(index int, size int64) {
 	// and "drop all torrents" leaves Stat as is. Use only this pointer below: it stays valid after Drop.
 	torrent := t.Torrent
 	t.Stat = state.TorrentPreload
+	t.preloadDownloadBytes = 0
 	t.muTorrent.Unlock()
 
 	defer func() {
@@ -107,6 +108,17 @@ func (t *Torrent) Preload(index int, size int64) {
 	// The download client writes straight to disk, so its progress is counted
 	// from the bytes read here instead of the torrstor cache.
 	var preloadedBytes atomic.Int64
+	// The log goroutine ticks once per second; a fast preload can finish before
+	// it runs, so publish the final progress before returning.
+	defer func() {
+		if useDownload {
+			preloaded := preloadedBytes.Load()
+			t.muTorrent.Lock()
+			t.PreloadedBytes = preloaded
+			t.preloadDownloadBytes = preloaded
+			t.muTorrent.Unlock()
+		}
+	}()
 
 	// Запуск лога в отдельном потоке
 	go func(stopChan <-chan struct{}) {
@@ -135,6 +147,7 @@ func (t *Torrent) Preload(index int, size int64) {
 					preloaded = preloadedBytes.Load()
 					t.muTorrent.Lock()
 					t.PreloadedBytes = preloaded
+					t.preloadDownloadBytes = preloaded
 					t.muTorrent.Unlock()
 				}
 				st := torrent.Stats()
