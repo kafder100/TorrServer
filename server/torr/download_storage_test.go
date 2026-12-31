@@ -650,3 +650,113 @@ func TestDownloadStorageRepairSkipsBoundaryWithNeighbourOnDisk(t *testing.T) {
 		t.Fatal("piece 1 must stay incomplete while a.bin exists on disk")
 	}
 }
+
+func TestDownloadStorageSharedBitmapAcrossImpls(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := metainfo.NewHashFromHex(strings.Repeat("5a", 20))
+	info := testDownloadInfo()
+	implA, err := newDownloadTorrentImpl(info, hash.HexString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	implB, err := newDownloadTorrentImpl(info, hash.HexString())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A completes piece 0 while B is still open. B must see the bit and its
+	// close must not flush an older bitmap that loses it.
+	if err := implA.Piece(info.Piece(0)).MarkComplete(); err != nil {
+		t.Fatal(err)
+	}
+	if c := implB.Piece(info.Piece(0)).Completion(); !c.Complete {
+		t.Fatal("second impl did not see a piece completed by the first impl")
+	}
+	if err := implB.Piece(info.Piece(2)).MarkComplete(); err != nil {
+		t.Fatal(err)
+	}
+	if err := implB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if c := implA.Piece(info.Piece(0)).Completion(); !c.Complete {
+		t.Fatal("closing the second impl lost piece 0 from the shared bitmap")
+	}
+	bits, err := os.ReadFile(filepath.Join(downloadDirForHash(hash.HexString()), "pieces.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bits) != 1 || bits[0] != 0b101 {
+		t.Fatalf("pieces.bin after closing second impl = %08b, want 00000101", bits)
+	}
+	if err := implA.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDownloadStorageNeverHealsInternalMissingPiece(t *testing.T) {
+	setupDownloadTestDir(t)
+	hashObj := metainfo.NewHashFromHex(strings.Repeat("5b", 20))
+	hash := hashObj.HexString()
+	info := testDownloadInfo()
+	saveSyncTestMeta(t, hash, info,
+		DownloadFileMeta{Id: 1, Path: "Movie/a.bin", Length: 6},
+		DownloadFileMeta{Id: 2, Path: "Movie/b.bin", Length: 6},
+	)
+	writeTestFullFile(t, hash, "Movie/a.bin", 6)
+	writeTestFullFile(t, hash, "Movie/b.bin", 6)
+	// Piece 0 (a.bin interior) is missing; piece 1 (shared boundary) and
+	// piece 2 (b.bin interior) are complete.
+	writeTestPieces(t, hash, []byte{0b110})
+	st, err := (downloadStorage{}).OpenTorrent(info, hashObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl := st.(*downloadTorrentImpl)
+	t.Cleanup(func() { impl.Close() })
+	if healed := healDownloadFileBoundaryPieces(hash, "Movie/a.bin"); len(healed) != 0 {
+		t.Fatalf("healDownloadFileBoundaryPieces = %v, want none for an internal missing piece", healed)
+	}
+	if c := impl.Piece(info.Piece(0)).Completion(); c.Complete {
+		t.Fatal("internal piece 0 must stay incomplete")
+	}
+	if dl, complete := downloadedFileState(hash, "Movie/a.bin", 6); dl != 2 || complete {
+		t.Fatalf("downloadedFileState = %d/%v, want 2/false", dl, complete)
+	}
+}
+
+func TestFlushDownloadStorageNowPersistsLiveBitmap(t *testing.T) {
+	setupDownloadTestDir(t)
+	hashObj := metainfo.NewHashFromHex(strings.Repeat("5c", 20))
+	hash := hashObj.HexString()
+	info := testDownloadInfo()
+	saveSyncTestMeta(t, hash, info, DownloadFileMeta{Id: 1, Path: "Movie/a.bin", Length: 6})
+	writeTestFullFile(t, hash, "Movie/a.bin", 6)
+	st, err := (downloadStorage{}).OpenTorrent(info, hashObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl := st.(*downloadTorrentImpl)
+	t.Cleanup(func() { impl.Close() })
+	for p := 0; p <= 1; p++ {
+		if err := impl.Piece(info.Piece(p)).MarkComplete(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	piecesPath := filepath.Join(downloadDirForHash(hash), "pieces.bin")
+	if _, err := os.Stat(piecesPath); !os.IsNotExist(err) {
+		t.Fatalf("pieces.bin was written before the flush interval elapsed: %v", err)
+	}
+	if err := flushDownloadStorageNow(hash); err != nil {
+		t.Fatal(err)
+	}
+	bits, err := os.ReadFile(piecesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bits) != 1 || bits[0] != 0b011 {
+		t.Fatalf("pieces.bin = %08b, want 00000011", bits)
+	}
+	if dl, complete, ok := downloadedFileStateFromBitmap(hash, "Movie/a.bin", 6); !ok || dl != 6 || !complete {
+		t.Fatalf("downloadedFileStateFromBitmap = %d/%v/%v, want 6/true/true", dl, complete, ok)
+	}
+}

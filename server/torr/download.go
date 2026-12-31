@@ -253,6 +253,12 @@ func StartDownload(hashHex string, index int) (*DownloadStatus, error) {
 		}
 		meta.Files = mergeDownloadFiles(existingFiles, newFiles)
 		applyDownloadSelection(meta.Files, targetIDs)
+		// A newly tracked file may share a boundary piece that a neighbour
+		// already completed before this file existed, when its bytes were not
+		// written. Clear those pieces so they are fetched and verified again.
+		if added := addedDownloadPaths(existingFiles, meta.Files); len(added) > 0 {
+			clearNewFileBoundaryPieces(hashHex, added, trackedPathsFromFiles(meta.Files))
+		}
 
 		ctx, cancel := context.WithCancel(context.Background())
 		task = &downloadTask{
@@ -477,6 +483,30 @@ func (t *downloadTask) run() {
 		}
 		flushDownloadStorage(t.hash)
 		if allComplete {
+			// The done state must be backed by the persisted bitmap: flush the
+			// live bits and re-check every target against pieces.bin so a file
+			// is never reported done while a piece is unverified.
+			if err := flushDownloadStorageNow(t.hash); err != nil {
+				log.TLogln("Download flush error:", t.hash, err)
+			}
+			for i := range t.files {
+				fs := &t.files[i]
+				if t.fileIDs != nil && !t.fileIDs[fs.Id] {
+					continue
+				}
+				dl, complete, ok := downloadedFileStateFromBitmap(t.hash, fs.Path, fs.Length)
+				if !ok || complete {
+					continue
+				}
+				allComplete = false
+				if dl != fs.Downloaded {
+					t.downloaded += dl - fs.Downloaded
+					fs.Downloaded = dl
+				}
+				fs.Complete = false
+			}
+		}
+		if allComplete {
 			t.state = DownloadDone
 			t.finished = time.Now().Unix()
 			t.speed = 0
@@ -641,6 +671,18 @@ func (t *downloadTask) addTarget(index int) (bool, error) {
 	if metaChanged || len(added) > 0 {
 		if err := saveDownloadMeta(metaSnap); err != nil {
 			log.TLogln("Download meta save error:", t.hash, err)
+		}
+	}
+	if len(added) > 0 {
+		addedPaths := make([]string, 0, len(added))
+		for _, f := range added {
+			addedPaths = append(addedPaths, f.Path)
+		}
+		cleared := clearNewFileBoundaryPieces(t.hash, addedPaths, trackedPathsFromFiles(metaSnap.Files))
+		if tor != nil {
+			for _, p := range cleared {
+				tor.Piece(p).UpdateCompletion()
+			}
 		}
 	}
 	return true, nil

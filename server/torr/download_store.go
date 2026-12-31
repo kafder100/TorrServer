@@ -158,14 +158,156 @@ func clearPiecesForFileOnDisk(hashHex, relPath string) []int {
 	if len(cleared) == 0 {
 		return nil
 	}
-	tmp := bitsPath + ".tmp"
-	if err := os.WriteFile(tmp, bits, 0o644); err != nil {
-		return nil
-	}
-	if err := os.Rename(tmp, bitsPath); err != nil {
+	if !writePiecesBitmap(hashHex, bits) {
 		return nil
 	}
 	return cleared
+}
+
+// writePiecesBitmap atomically replaces pieces.bin with bits.
+func writePiecesBitmap(hashHex string, bits []byte) bool {
+	bitsPath := filepath.Join(downloadDirForHash(hashHex), "pieces.bin")
+	tmp := bitsPath + ".tmp"
+	if err := os.WriteFile(tmp, bits, 0o644); err != nil {
+		return false
+	}
+	if err := os.Rename(tmp, bitsPath); err != nil {
+		return false
+	}
+	return true
+}
+
+// clearPiecesOnDisk clears the given piece bits in pieces.bin when no download
+// storage is open, returning the pieces whose bit changed.
+func clearPiecesOnDisk(hashHex string, pieces []int) []int {
+	if len(pieces) == 0 {
+		return nil
+	}
+	info, _, _, ok := loadDownloadInfo(hashHex)
+	if !ok || info == nil || info.PieceLength <= 0 {
+		return nil
+	}
+	bitsPath := filepath.Join(downloadDirForHash(hashHex), "pieces.bin")
+	bits, err := os.ReadFile(bitsPath)
+	if err != nil || len(bits) != (info.NumPieces()+7)/8 {
+		return nil
+	}
+	var cleared []int
+	for _, p := range pieces {
+		if p < 0 || p/8 >= len(bits) {
+			continue
+		}
+		mask := byte(1 << uint(p%8))
+		if bits[p/8]&mask == 0 {
+			continue
+		}
+		bits[p/8] &^= mask
+		cleared = append(cleared, p)
+	}
+	if len(cleared) == 0 {
+		return nil
+	}
+	if !writePiecesBitmap(hashHex, bits) {
+		return nil
+	}
+	return cleared
+}
+
+// boundaryPiecesOverlappingTrackedFile returns the pieces that overlap relPath
+// and another tracked torrent file. A neighbour download completes such a
+// piece before relPath is tracked, when relPath's bytes are skipped because the
+// file is unknown; the bit must be cleared so the piece is fetched again and
+// both files' bytes are written and verified.
+func boundaryPiecesOverlappingTrackedFile(hashHex, relPath string, tracked map[string]bool) []int {
+	info, files, _, ok := loadDownloadInfo(hashHex)
+	if !ok || info == nil || info.PieceLength <= 0 {
+		return nil
+	}
+	rel := filepath.ToSlash(relPath)
+	fi, ok := files[rel]
+	if !ok || fi.length <= 0 {
+		return nil
+	}
+	var totalLength int64
+	for _, of := range files {
+		if end := of.offset + of.length; end > totalLength {
+			totalLength = end
+		}
+	}
+	p0 := int(fi.offset / info.PieceLength)
+	p1 := int((fi.offset + fi.length - 1) / info.PieceLength)
+	var pieces []int
+	for p := p0; p <= p1; p++ {
+		pieceStart := int64(p) * info.PieceLength
+		pieceEnd := pieceStart + info.PieceLength
+		if pieceEnd > totalLength {
+			pieceEnd = totalLength
+		}
+		if pieceStart >= fi.offset && pieceEnd <= fi.offset+fi.length {
+			continue
+		}
+		for otherRel, of := range files {
+			if otherRel == rel || of.length <= 0 || !tracked[otherRel] {
+				continue
+			}
+			if of.offset+of.length > pieceStart && of.offset < pieceEnd {
+				pieces = append(pieces, p)
+				break
+			}
+		}
+	}
+	return pieces
+}
+
+// clearNewFileBoundaryPieces clears boundary pieces that newly tracked files
+// share with other tracked files. Without this a piece completed earlier by the
+// neighbour keeps its bit while the new file's slice of it is still unwritten
+// (zeros), so the file is reported complete yet corrupted at its start.
+func clearNewFileBoundaryPieces(hashHex string, addedPaths []string, tracked map[string]bool) []int {
+	var pieces []int
+	seen := make(map[int]bool)
+	for _, rel := range addedPaths {
+		for _, p := range boundaryPiecesOverlappingTrackedFile(hashHex, rel, tracked) {
+			if seen[p] {
+				continue
+			}
+			seen[p] = true
+			pieces = append(pieces, p)
+		}
+	}
+	if len(pieces) == 0 {
+		return nil
+	}
+	return clearDownloadPieces(hashHex, pieces)
+}
+
+// trackedPathsFromFiles returns the slash-separated paths kept in a metadata
+// file list.
+func trackedPathsFromFiles(files []DownloadFileMeta) map[string]bool {
+	tracked := make(map[string]bool, len(files))
+	for _, f := range files {
+		tracked[filepath.ToSlash(f.Path)] = true
+	}
+	return tracked
+}
+
+// addedDownloadPaths returns the paths present in merged but not in existing,
+// i.e. the files newly tracked by a download request.
+func addedDownloadPaths(existing, merged []DownloadFileMeta) []string {
+	have := make(map[string]bool, len(existing))
+	for _, f := range existing {
+		have[filepath.ToSlash(f.Path)] = true
+	}
+	var added []string
+	for _, f := range merged {
+		p := filepath.ToSlash(f.Path)
+		if have[p] {
+			continue
+		}
+		have[p] = true
+		added = append(added, f.Path)
+	}
+	return added
 }
 
 func downloadDirForHash(hashHex string) string {

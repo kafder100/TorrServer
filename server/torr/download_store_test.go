@@ -623,3 +623,78 @@ func TestClearPiecesForFileOnDiskKeepsSharedBoundary(t *testing.T) {
 		t.Fatalf("pieces.bin after neighbour removal = %08b, want 100", bits)
 	}
 }
+
+func TestClearNewFileBoundaryPiecesClearsSharedPiece(t *testing.T) {
+	setupDownloadTestDir(t)
+	hashObj := metainfo.NewHashFromHex(strings.Repeat("5d", 20))
+	hash := hashObj.HexString()
+	info := testDownloadInfo()
+	// a.bin was downloaded earlier; its download completed the shared boundary
+	// piece 1 while b.bin was not tracked yet, so b.bin's slice was not written.
+	saveSyncTestMeta(t, hash, info, DownloadFileMeta{Id: 1, Path: "Movie/a.bin", Length: 6})
+	writeTestFullFile(t, hash, "Movie/a.bin", 6)
+	writeTestPieces(t, hash, []byte{0b111})
+	saveSyncTestMeta(t, hash, info,
+		DownloadFileMeta{Id: 1, Path: "Movie/a.bin", Length: 6},
+		DownloadFileMeta{Id: 2, Path: "Movie/b.bin", Length: 6},
+	)
+	writeTestFullFile(t, hash, "Movie/b.bin", 6)
+
+	cleared := clearNewFileBoundaryPieces(hash, []string{"Movie/b.bin"}, trackedPathsFromFiles([]DownloadFileMeta{
+		{Id: 1, Path: "Movie/a.bin", Length: 6},
+		{Id: 2, Path: "Movie/b.bin", Length: 6},
+	}))
+	if len(cleared) != 1 || cleared[0] != 1 {
+		t.Fatalf("clearNewFileBoundaryPieces = %v, want [1]", cleared)
+	}
+	bits, err := os.ReadFile(filepath.Join(downloadDirForHash(hash), "pieces.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bits) != 1 || bits[0] != 0b101 {
+		t.Fatalf("pieces.bin after clearing shared boundary = %08b, want 00000101", bits)
+	}
+	if dl, complete := downloadedFileState(hash, "Movie/b.bin", 6); dl != 4 || complete {
+		t.Fatalf("b.bin after clearing shared boundary: downloaded=%d complete=%v, want 4/false", dl, complete)
+	}
+}
+
+func TestClearNewFileBoundaryPiecesUpdatesLiveImpl(t *testing.T) {
+	setupDownloadTestDir(t)
+	hashObj := metainfo.NewHashFromHex(strings.Repeat("5e", 20))
+	hash := hashObj.HexString()
+	info := testDownloadInfo()
+	saveSyncTestMeta(t, hash, info,
+		DownloadFileMeta{Id: 1, Path: "Movie/a.bin", Length: 6},
+		DownloadFileMeta{Id: 2, Path: "Movie/b.bin", Length: 6},
+	)
+	writeTestFullFile(t, hash, "Movie/a.bin", 6)
+	writeTestFullFile(t, hash, "Movie/b.bin", 6)
+	writeTestPieces(t, hash, []byte{0b111})
+	st, err := (downloadStorage{}).OpenTorrent(info, hashObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl := st.(*downloadTorrentImpl)
+	t.Cleanup(func() { impl.Close() })
+	if c := impl.Piece(info.Piece(1)).Completion(); !c.Complete {
+		t.Fatal("piece 1 should be complete before clearing")
+	}
+	cleared := clearNewFileBoundaryPieces(hash, []string{"Movie/b.bin"}, map[string]bool{
+		"Movie/a.bin": true,
+		"Movie/b.bin": true,
+	})
+	if len(cleared) != 1 || cleared[0] != 1 {
+		t.Fatalf("clearNewFileBoundaryPieces = %v, want [1]", cleared)
+	}
+	if c := impl.Piece(info.Piece(1)).Completion(); c.Complete {
+		t.Fatal("live storage still reports the cleared boundary piece complete")
+	}
+	bits, err := os.ReadFile(filepath.Join(downloadDirForHash(hash), "pieces.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bits) != 1 || bits[0] != 0b101 {
+		t.Fatalf("pieces.bin after live clear = %08b, want 00000101", bits)
+	}
+}

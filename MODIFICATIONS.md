@@ -44,6 +44,19 @@ Modifications made on 2026-12-30:
   is cleared or healed, and progress is capped below 100% until every piece is verified.
   Files currently being watched or read report `in_use` in the download status, and
   the UI asks for confirmation before deleting such a file.
+  A boundary piece shared with a file that becomes newly tracked is cleared so the
+  previously skipped slice of the new file is fetched; all storage impls for one hash
+  share a single piece bitmap, and the task flushes and re-checks the disk bitmap
+  before reporting `done`.
+- **Shared piece bitmap and reliable completion.** Every open direct-to-disk
+  storage for one torrent shares a single piece bitmap, so a closing stream
+  storage can no longer flush an older bitmap over `pieces.bin` and lose
+  pieces verified by the download task. When a file becomes tracked after its
+  neighbour was already downloaded, the boundary piece they share is cleared
+  and fetched again so the new file's bytes are actually written (the
+  neighbour's earlier download skipped the then-untracked file, leaving zeros).
+  The done state is reported only after the live bitmap is flushed and each
+  target file is re-checked against `pieces.bin` on disk.
 - **Download progress log.** The server logs progress once per second in its own
   format: `Download: <hash> <downloaded> / <total> (<percent>%) Speed: ... Peers: ... [ Seeds: ... ]`.
 - **Serving downloaded files.** `/play/:hash/:id` and `/stream?...&play` serve a fully

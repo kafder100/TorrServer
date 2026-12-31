@@ -55,15 +55,91 @@ type downloadStorageFile struct {
 	written int64
 }
 
+// downloadPieceState is the piece completion bitmap shared by every open
+// storage impl of a torrent. A stream client and the download task can each
+// open a torrent client for the same hash; with per-impl copies, a closing
+// impl would flush its older bitmap over pieces.bin and lose pieces verified
+// by the other impl.
+type downloadPieceState struct {
+	mu        sync.Mutex
+	hash      string
+	pieces    []byte
+	dirty     bool
+	lastFlush time.Time
+	refs      int
+}
+
+var downloadPieceStates = struct {
+	mu sync.Mutex
+	m  map[string]*downloadPieceState
+}{m: make(map[string]*downloadPieceState)}
+
+// acquireDownloadPieceState returns the shared bitmap for hash, loading
+// pieces.bin when no storage is open for the torrent yet.
+func acquireDownloadPieceState(hash string, numPieces int) *downloadPieceState {
+	downloadPieceStates.mu.Lock()
+	defer downloadPieceStates.mu.Unlock()
+	if st := downloadPieceStates.m[hash]; st != nil {
+		st.refs++
+		return st
+	}
+	st := &downloadPieceState{
+		hash:      hash,
+		pieces:    make([]byte, (numPieces+7)/8),
+		lastFlush: time.Now(),
+		refs:      1,
+	}
+	if data, err := os.ReadFile(filepath.Join(downloadDirForHash(hash), "pieces.bin")); err == nil && len(data) == len(st.pieces) {
+		copy(st.pieces, data)
+	}
+	downloadPieceStates.m[hash] = st
+	return st
+}
+
+func releaseDownloadPieceState(st *downloadPieceState) {
+	if st == nil {
+		return
+	}
+	downloadPieceStates.mu.Lock()
+	defer downloadPieceStates.mu.Unlock()
+	st.refs--
+	if st.refs <= 0 && downloadPieceStates.m[st.hash] == st {
+		delete(downloadPieceStates.m, st.hash)
+	}
+}
+
+func (s *downloadPieceState) complete(index int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if index < 0 || index/8 >= len(s.pieces) {
+		return false
+	}
+	return s.pieces[index/8]&(1<<uint(index%8)) != 0
+}
+
+func (s *downloadPieceState) set(index int, complete bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if index < 0 || index/8 >= len(s.pieces) {
+		return
+	}
+	mask := byte(1 << uint(index%8))
+	if complete {
+		s.pieces[index/8] |= mask
+	} else {
+		s.pieces[index/8] &^= mask
+	}
+	s.dirty = true
+}
+
 type downloadTorrentImpl struct {
-	mu          sync.Mutex
-	hash        string
-	pieceLength int64
-	files       []downloadStorageFile
-	open        map[string]*os.File
-	pieces      []byte
-	dirty       bool
-	lastFlush   time.Time
+	mu            sync.Mutex
+	hash          string
+	pieceLength   int64
+	files         []downloadStorageFile
+	open          map[string]*os.File
+	state         *downloadPieceState
+	stateReleased bool
 }
 
 func newDownloadTorrentImpl(info *metainfo.Info, hash string) (*downloadTorrentImpl, error) {
@@ -74,7 +150,6 @@ func newDownloadTorrentImpl(info *metainfo.Info, hash string) (*downloadTorrentI
 		hash:        hash,
 		pieceLength: info.PieceLength,
 		open:        make(map[string]*os.File),
-		lastFlush:   time.Now(),
 	}
 	var offset int64
 	for _, fi := range info.UpvertedFiles() {
@@ -91,10 +166,7 @@ func newDownloadTorrentImpl(info *metainfo.Info, hash string) (*downloadTorrentI
 		})
 		offset += fi.Length
 	}
-	impl.pieces = make([]byte, (info.NumPieces()+7)/8)
-	if data, err := os.ReadFile(impl.piecesPath()); err == nil && len(data) == len(impl.pieces) {
-		copy(impl.pieces, data)
-	}
+	impl.state = acquireDownloadPieceState(hash, info.NumPieces())
 	impl.clearMissingFilePieces(info)
 	impl.repairSharedBoundaryPieces()
 	return impl, nil
@@ -501,9 +573,63 @@ func flushDownloadStorage(hashHex string) {
 	}
 	impl.mu.Lock()
 	defer impl.mu.Unlock()
-	if impl.dirty && time.Since(impl.lastFlush) >= 5*time.Second {
+	if impl.shouldFlushLocked(5 * time.Second) {
 		_ = impl.flushPieces()
 	}
+}
+
+// flushDownloadStorageNow persists the live piece bitmap regardless of the
+// flush interval. The task calls it before reporting the done state so that
+// state is backed by pieces.bin on disk.
+func flushDownloadStorageNow(hashHex string) error {
+	impl := downloadStorageForHash(hashHex)
+	if impl == nil {
+		return nil
+	}
+	impl.mu.Lock()
+	defer impl.mu.Unlock()
+	return impl.flushPieces()
+}
+
+// clearDownloadPieces clears completion bits in every open storage impl for
+// the hash, falling back to pieces.bin when none is open. It returns the
+// pieces whose bit changed.
+func clearDownloadPieces(hashHex string, pieces []int) []int {
+	if len(pieces) == 0 {
+		return nil
+	}
+	impls := downloadStoragesForHash(hashHex)
+	if len(impls) == 0 {
+		return clearPiecesOnDisk(hashHex, pieces)
+	}
+	var cleared []int
+	for _, impl := range impls {
+		c := impl.clearPieceBits(pieces)
+		if len(cleared) == 0 {
+			cleared = c
+		}
+	}
+	return cleared
+}
+
+// clearPieceBits clears the listed completion bits in the shared bitmap and
+// flushes it. It is used when a newly tracked file may not have its bytes in a
+// boundary piece that its neighbour completed earlier.
+func (t *downloadTorrentImpl) clearPieceBits(pieces []int) []int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var cleared []int
+	for _, p := range pieces {
+		if !t.pieceComplete(p) {
+			continue
+		}
+		t.setPieceComplete(p, false)
+		cleared = append(cleared, p)
+	}
+	if len(cleared) > 0 {
+		_ = t.flushPieces()
+	}
+	return cleared
 }
 
 func downloadFileWritten(hashHex, relPath string) int64 {
@@ -556,42 +682,54 @@ func clearDownloadFilePiecesBeyondSize(hashHex, relPath string) []int {
 	return impl.clearPiecesBeyondFileSize(filepath.ToSlash(relPath))
 }
 
-// piecesSnapshot copies the in-memory completion bitmap and piece length.
+// piecesSnapshot copies the shared in-memory completion bitmap and piece length.
 func (t *downloadTorrentImpl) piecesSnapshot() ([]byte, int64, bool) {
-	if t == nil {
+	if t == nil || t.state == nil || t.pieceLength <= 0 {
 		return nil, 0, false
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if len(t.pieces) == 0 || t.pieceLength <= 0 {
+	t.state.mu.Lock()
+	defer t.state.mu.Unlock()
+	if len(t.state.pieces) == 0 {
 		return nil, 0, false
 	}
-	return append([]byte(nil), t.pieces...), t.pieceLength, true
+	return append([]byte(nil), t.state.pieces...), t.pieceLength, true
 }
 
 func (t *downloadTorrentImpl) pieceComplete(index int) bool {
-	if index < 0 || index/8 >= len(t.pieces) {
+	if t.state == nil {
 		return false
 	}
-	return t.pieces[index/8]&(1<<uint(index%8)) != 0
+	return t.state.complete(index)
 }
 
 func (t *downloadTorrentImpl) setPieceComplete(index int, complete bool) {
-	if index < 0 || index/8 >= len(t.pieces) {
+	if t.state == nil {
 		return
 	}
-	mask := byte(1 << uint(index%8))
-	if complete {
-		t.pieces[index/8] |= mask
-	} else {
-		t.pieces[index/8] &^= mask
-	}
-	t.dirty = true
+	t.state.set(index, complete)
 }
 
-// flushPieces writes the completion bitmap atomically. The caller must hold t.mu.
+// shouldFlushLocked reports whether the shared bitmap has unflushed changes
+// older than interval. The caller must hold t.mu.
+func (t *downloadTorrentImpl) shouldFlushLocked(interval time.Duration) bool {
+	if t.state == nil {
+		return false
+	}
+	t.state.mu.Lock()
+	defer t.state.mu.Unlock()
+	return t.state.dirty && time.Since(t.state.lastFlush) >= interval
+}
+
+// flushPieces writes the shared completion bitmap atomically. The caller must
+// hold t.mu.
 func (t *downloadTorrentImpl) flushPieces() error {
-	if !t.dirty {
+	if t.state == nil {
+		return nil
+	}
+	s := t.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.dirty {
 		return nil
 	}
 	dir := downloadDirForHash(t.hash)
@@ -599,14 +737,14 @@ func (t *downloadTorrentImpl) flushPieces() error {
 		return err
 	}
 	tmp := t.piecesPath() + ".tmp"
-	if err := os.WriteFile(tmp, t.pieces, 0o644); err != nil {
+	if err := os.WriteFile(tmp, s.pieces, 0o644); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, t.piecesPath()); err != nil {
 		return err
 	}
-	t.dirty = false
-	t.lastFlush = time.Now()
+	s.dirty = false
+	s.lastFlush = time.Now()
 	return nil
 }
 
@@ -632,7 +770,6 @@ func (t *downloadTorrentImpl) Close() error {
 	}
 	downloadStorages.mu.Unlock()
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	var firstErr error
 	for path, f := range t.open {
 		if err := f.Close(); err != nil && firstErr == nil {
@@ -642,6 +779,12 @@ func (t *downloadTorrentImpl) Close() error {
 	}
 	if err := t.flushPieces(); err != nil && firstErr == nil {
 		firstErr = err
+	}
+	release := !t.stateReleased
+	t.stateReleased = true
+	t.mu.Unlock()
+	if release {
+		releaseDownloadPieceState(t.state)
 	}
 	return firstErr
 }
@@ -826,7 +969,7 @@ func (p *downloadPiece) MarkComplete() error {
 	// The piece's bytes are now counted as verified, so drop them from the
 	// partial-written progress to avoid double counting.
 	t.dropPieceWrittenLocked(p.offset, p.offset+p.length)
-	if time.Since(t.lastFlush) >= 5*time.Second {
+	if t.shouldFlushLocked(5 * time.Second) {
 		_ = t.flushPieces()
 	}
 	return nil
@@ -840,7 +983,7 @@ func (p *downloadPiece) MarkNotComplete() error {
 	// The piece was rejected and will be written again; keeping its written
 	// bytes would make progress reach 100% while the piece is still missing.
 	t.dropPieceWrittenLocked(p.offset, p.offset+p.length)
-	if time.Since(t.lastFlush) >= 5*time.Second {
+	if t.shouldFlushLocked(5 * time.Second) {
 		_ = t.flushPieces()
 	}
 	return nil
