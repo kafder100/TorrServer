@@ -1,11 +1,15 @@
 package torr
 
 import (
+	"bytes"
+	"crypto/sha1"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -96,7 +100,13 @@ func pieceSharedWithOtherFileOnDisk(hashHex string, files map[string]downloadInf
 		if err != nil {
 			continue
 		}
-		if st, err := os.Stat(full); err == nil && st.Size() > 0 {
+		// The neighbour only keeps the piece alive when its own slice of the
+		// piece is on disk; a short leftover file cannot provide those bytes.
+		sliceEnd := of.offset + of.length
+		if pieceEnd < sliceEnd {
+			sliceEnd = pieceEnd
+		}
+		if st, err := os.Stat(full); err == nil && st.Size() >= sliceEnd-of.offset {
 			return true
 		}
 	}
@@ -104,19 +114,227 @@ func pieceSharedWithOtherFileOnDisk(hashHex string, files map[string]downloadInf
 }
 
 // pieceOverlapsTrackedFile reports whether a piece overlaps another torrent
-// file that is still listed in torrent.json. A neighbour that is still tracked
-// may simply not have been written yet, so its shared piece must not be healed.
-func pieceOverlapsTrackedFile(files map[string]downloadInfoFile, tracked map[string]bool, relPath string, pieceStart, pieceEnd int64) bool {
+// file that is still listed in torrent.json and has bytes on disk (a live or
+// complete neighbour). A tracked neighbour whose file is missing or still zero
+// bytes cannot be written by anyone else, so it must not block healing.
+func pieceOverlapsTrackedFile(hashHex string, files map[string]downloadInfoFile, tracked map[string]bool, relPath string, pieceStart, pieceEnd int64) bool {
 	rel := filepath.ToSlash(relPath)
 	for otherRel, of := range files {
 		if otherRel == rel || of.length <= 0 || !tracked[otherRel] {
 			continue
 		}
-		if of.offset+of.length > pieceStart && of.offset < pieceEnd {
+		if of.offset+of.length <= pieceStart || of.offset >= pieceEnd {
+			continue
+		}
+		full, err := downloadFilePath(hashHex, otherRel)
+		if err != nil {
+			continue
+		}
+		sliceEnd := of.offset + of.length
+		if pieceEnd < sliceEnd {
+			sliceEnd = pieceEnd
+		}
+		if st, err := os.Stat(full); err == nil && st.Size() >= sliceEnd-of.offset {
 			return true
 		}
 	}
 	return false
+}
+
+// verifyPieceOnDisk hashes piece p from the torrent files on disk and compares
+// it with the metainfo SHA1. It returns false when any overlapping file is
+// missing or too short for its slice, because such a piece cannot match.
+func verifyPieceOnDisk(hashHex string, info *metainfo.Info, files map[string]downloadInfoFile, p int) bool {
+	if info == nil || info.PieceLength <= 0 || p < 0 || p >= info.NumPieces() {
+		return false
+	}
+	pieceStart := int64(p) * info.PieceLength
+	pieceEnd := pieceStart + info.PieceLength
+	var totalLength int64
+	for _, of := range files {
+		if end := of.offset + of.length; end > totalLength {
+			totalLength = end
+		}
+	}
+	if pieceEnd > totalLength {
+		pieceEnd = totalLength
+	}
+	length := pieceEnd - pieceStart
+	if length <= 0 {
+		return false
+	}
+	type pieceSlice struct {
+		full      string
+		fileAt    int64
+		pieceAt   int64
+		sliceSize int64
+	}
+	var slices []pieceSlice
+	for rel, of := range files {
+		if of.length <= 0 || of.offset+of.length <= pieceStart || of.offset >= pieceEnd {
+			continue
+		}
+		a := pieceStart
+		if of.offset > a {
+			a = of.offset
+		}
+		b := pieceEnd
+		if of.offset+of.length < b {
+			b = of.offset + of.length
+		}
+		full, err := downloadFilePath(hashHex, rel)
+		if err != nil {
+			return false
+		}
+		slices = append(slices, pieceSlice{full: full, fileAt: a - of.offset, pieceAt: a - pieceStart, sliceSize: b - a})
+	}
+	sort.Slice(slices, func(i, j int) bool { return slices[i].pieceAt < slices[j].pieceAt })
+	h := sha1.New()
+	buf := make([]byte, 64*1024)
+	var pos int64
+	for _, s := range slices {
+		if s.pieceAt != pos {
+			return false
+		}
+		f, err := os.Open(s.full)
+		if err != nil {
+			return false
+		}
+		n, err := io.CopyBuffer(h, io.NewSectionReader(f, s.fileAt, s.sliceSize), buf)
+		_ = f.Close()
+		if err != nil || n != s.sliceSize {
+			return false
+		}
+		pos += s.sliceSize
+	}
+	if pos != length {
+		return false
+	}
+	want := info.Pieces[p*20 : (p+1)*20]
+	return bytes.Equal(h.Sum(nil), want)
+}
+
+// fileBoundaryPieces returns the piece indices of fi that also cover another
+// torrent file. A piece entirely inside the file was hash-verified by the
+// client when downloaded; a shared boundary piece can be marked complete
+// while this file's own slice of it is still zeros.
+func fileBoundaryPieces(info *metainfo.Info, files map[string]downloadInfoFile, fi downloadInfoFile) []int {
+	if info == nil || info.PieceLength <= 0 || fi.length <= 0 {
+		return nil
+	}
+	var totalLength int64
+	for _, of := range files {
+		if end := of.offset + of.length; end > totalLength {
+			totalLength = end
+		}
+	}
+	p0 := int(fi.offset / info.PieceLength)
+	p1 := int((fi.offset + fi.length - 1) / info.PieceLength)
+	var pieces []int
+	for p := p0; p <= p1; p++ {
+		if p != p0 && p != p1 {
+			continue
+		}
+		pieceStart := int64(p) * info.PieceLength
+		pieceEnd := pieceStart + info.PieceLength
+		if pieceEnd > totalLength {
+			pieceEnd = totalLength
+		}
+		overlaps := 0
+		for _, of := range files {
+			if of.length <= 0 {
+				continue
+			}
+			if of.offset+of.length > pieceStart && of.offset < pieceEnd {
+				overlaps++
+			}
+		}
+		if overlaps > 1 {
+			pieces = append(pieces, p)
+		}
+	}
+	return pieces
+}
+
+// pieceRepairableByFetch reports whether fetching piece p again can produce a
+// valid hash. Only tracked files are written by a fetch, so an overlapping
+// untracked file must already cover its slice on disk; a removed neighbour
+// with no bytes leaves a slice no fetch can rewrite.
+func pieceRepairableByFetch(hashHex string, info *metainfo.Info, files map[string]downloadInfoFile, tracked map[string]bool, p int) bool {
+	pieceStart := int64(p) * info.PieceLength
+	pieceEnd := pieceStart + info.PieceLength
+	for rel, of := range files {
+		if of.length <= 0 || of.offset+of.length <= pieceStart || of.offset >= pieceEnd {
+			continue
+		}
+		if tracked[rel] {
+			continue
+		}
+		sliceEnd := of.offset + of.length
+		if pieceEnd < sliceEnd {
+			sliceEnd = pieceEnd
+		}
+		full, err := downloadFilePath(hashHex, rel)
+		if err != nil {
+			return false
+		}
+		st, err := os.Stat(full)
+		if err != nil || st.Size() < sliceEnd-of.offset {
+			return false
+		}
+	}
+	return true
+}
+
+// currentDownloadBitmap returns the live completion bitmap of an open download
+// storage or, when none is open, the persisted pieces.bin.
+func currentDownloadBitmap(hashHex string, info *metainfo.Info) []byte {
+	if bits, pieceLen, ok := downloadStorageBitmap(hashHex); ok && pieceLen == info.PieceLength {
+		return bits
+	}
+	bits, err := os.ReadFile(filepath.Join(downloadDirForHash(hashHex), "pieces.bin"))
+	if err != nil || len(bits) != (info.NumPieces()+7)/8 {
+		return nil
+	}
+	return bits
+}
+
+// auditDownloadFileBoundaryPieces verifies the shared boundary pieces of
+// relPath against the metainfo SHA1 and clears the completion bit of any piece
+// whose on-disk bytes do not hash correctly and can be fixed by fetching it
+// again. This recovers a piece that was healed while the neighbour was not
+// tracked yet: the bit is persisted but this file's slice was never written.
+func auditDownloadFileBoundaryPieces(hashHex, relPath string) []int {
+	info, files, tracked, ok := loadDownloadInfo(hashHex)
+	if !ok || info == nil || info.PieceLength <= 0 {
+		return nil
+	}
+	rel := filepath.ToSlash(relPath)
+	fi, ok := files[rel]
+	if !ok || fi.length <= 0 {
+		return nil
+	}
+	bits := currentDownloadBitmap(hashHex, info)
+	if bits == nil {
+		return nil
+	}
+	var mismatched []int
+	for _, p := range fileBoundaryPieces(info, files, fi) {
+		if p/8 >= len(bits) || bits[p/8]&(1<<uint(p%8)) == 0 {
+			continue
+		}
+		if verifyPieceOnDisk(hashHex, info, files, p) {
+			continue
+		}
+		if !pieceRepairableByFetch(hashHex, info, files, tracked, p) {
+			continue
+		}
+		mismatched = append(mismatched, p)
+	}
+	if len(mismatched) == 0 {
+		return nil
+	}
+	return clearDownloadPieces(hashHex, mismatched)
 }
 
 // clearPiecesForFileOnDisk clears the completion bits of every piece that
@@ -602,7 +820,7 @@ func downloadedFileStateFromBits(hashHex string, info *metainfo.Info, files map[
 			if pieceSharedWithOtherFileOnDisk(hashHex, files, relPath, sp.rawStart, sp.rawEnd) {
 				continue
 			}
-			if pieceOverlapsTrackedFile(files, tracked, relPath, sp.rawStart, sp.rawEnd) {
+			if pieceOverlapsTrackedFile(hashHex, files, tracked, relPath, sp.rawStart, sp.rawEnd) {
 				continue
 			}
 			sp.ok = true

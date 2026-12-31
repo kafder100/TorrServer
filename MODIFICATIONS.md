@@ -47,7 +47,10 @@ Modifications made on 2026-12-30:
   A boundary piece shared with a file that becomes newly tracked is cleared so the
   previously skipped slice of the new file is fetched; all storage impls for one hash
   share a single piece bitmap, and the task flushes and re-checks the disk bitmap
-  before reporting `done`.
+  before reporting `done`. Boundary pieces marked complete are verified against the
+  torrent SHA1 when a file becomes a target; a mismatch clears the bit so the piece is
+  refetched. Healing skips tracked neighbours only when they still cover their slice,
+  and `getFile` does not poison an untracked file as deleted.
 - **Shared piece bitmap and reliable completion.** Every open direct-to-disk
   storage for one torrent shares a single piece bitmap, so a closing stream
   storage can no longer flush an older bitmap over `pieces.bin` and lose

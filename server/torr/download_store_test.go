@@ -520,13 +520,14 @@ func TestDownloadedFileStateKeepsBoundaryForLiveNeighbour(t *testing.T) {
 	writeTestFullFile(t, hash, "Movie/b.bin", 6)
 	writeTestPieces(t, hash, []byte{0b100})
 
-	// a.bin is still tracked even though it is not on disk yet, so piece 1
-	// may be missing because it was not downloaded rather than cleared.
-	if dl, complete := downloadedFileState(hash, "Movie/b.bin", 6); dl != 4 || complete {
-		t.Fatalf("b.bin with tracked neighbour: downloaded=%d complete=%v, want 4/false", dl, complete)
+	// a.bin is tracked but has no bytes on disk yet, so it can never supply
+	// its slice of piece 1; the boundary must not block b.bin forever.
+	if dl, complete := downloadedFileState(hash, "Movie/b.bin", 6); dl != 6 || !complete {
+		t.Fatalf("b.bin with missing tracked neighbour: downloaded=%d complete=%v, want 6/true", dl, complete)
 	}
 
-	// Once the neighbour exists on disk its bytes must not be assumed present.
+	// Once the neighbour exists on disk its bytes may still be written, so the
+	// boundary piece must not be healed for b.bin.
 	writeTestFullFile(t, hash, "Movie/a.bin", 6)
 	if dl, complete := downloadedFileState(hash, "Movie/b.bin", 6); dl != 4 || complete {
 		t.Fatalf("b.bin with neighbour on disk: downloaded=%d complete=%v, want 4/false", dl, complete)

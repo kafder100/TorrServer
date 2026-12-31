@@ -566,7 +566,7 @@ func TestDownloadStorageHealsUntrackedBoundaryPieceLive(t *testing.T) {
 	if c := impl.Piece(info.Piece(1)).Completion(); c.Complete {
 		t.Fatal("piece 1 must not be complete before healing")
 	}
-	healed := healDownloadFileBoundaryPieces(hash, "Movie/a.bin")
+	healed := healDownloadFileBoundaryPieces(hash, "Movie/a.bin", nil)
 	if len(healed) != 1 || healed[0] != 1 {
 		t.Fatalf("healDownloadFileBoundaryPieces = %v, want [1]", healed)
 	}
@@ -597,8 +597,9 @@ func TestDownloadStorageKeepsBoundaryForTrackedNeighbourLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// b.bin is tracked even though it is not on disk yet, so piece 1 may still
-	// be written by b.bin's download and must not be healed.
+	// b.bin is tracked but has no bytes on disk yet. While b.bin is not being
+	// fetched it can never supply its slice, so the boundary is healed; while
+	// the task is fetching it (active) the boundary must stay unhealed.
 	meta := &DownloadMeta{
 		Hash:      hash,
 		Name:      "Movie",
@@ -623,11 +624,29 @@ func TestDownloadStorageKeepsBoundaryForTrackedNeighbourLive(t *testing.T) {
 	if err := impl.Piece(info.Piece(0)).MarkComplete(); err != nil {
 		t.Fatal(err)
 	}
-	if healed := healDownloadFileBoundaryPieces(hash, "Movie/a.bin"); len(healed) != 0 {
-		t.Fatalf("healDownloadFileBoundaryPieces = %v, want none for tracked neighbour", healed)
+	if healed := healDownloadFileBoundaryPieces(hash, "Movie/a.bin", map[string]bool{"Movie/b.bin": true}); len(healed) != 0 {
+		t.Fatalf("healDownloadFileBoundaryPieces = %v, want none while neighbour is active", healed)
 	}
-	if dl, complete := downloadedFileState(hash, "Movie/a.bin", 6); dl != 4 || complete {
-		t.Fatalf("downloadedFileState = %d/%v, want 4/false", dl, complete)
+	if c := impl.Piece(info.Piece(1)).Completion(); c.Complete {
+		t.Fatal("piece 1 must stay incomplete while the neighbour is being fetched")
+	}
+
+	// A neighbour that is tracked and complete on disk may still be written.
+	writeTestFullFile(t, hash, "Movie/b.bin", 6)
+	if healed := healDownloadFileBoundaryPieces(hash, "Movie/a.bin", nil); len(healed) != 0 {
+		t.Fatalf("healDownloadFileBoundaryPieces = %v, want none for neighbour on disk", healed)
+	}
+
+	// With the neighbour gone and not active, the unverifiable boundary heals.
+	bFull, err := downloadFilePath(hash, "Movie/b.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(bFull); err != nil {
+		t.Fatal(err)
+	}
+	if healed := healDownloadFileBoundaryPieces(hash, "Movie/a.bin", nil); len(healed) != 1 || healed[0] != 1 {
+		t.Fatalf("healDownloadFileBoundaryPieces = %v, want [1] for missing tracked neighbour", healed)
 	}
 }
 
@@ -713,7 +732,7 @@ func TestDownloadStorageNeverHealsInternalMissingPiece(t *testing.T) {
 	}
 	impl := st.(*downloadTorrentImpl)
 	t.Cleanup(func() { impl.Close() })
-	if healed := healDownloadFileBoundaryPieces(hash, "Movie/a.bin"); len(healed) != 0 {
+	if healed := healDownloadFileBoundaryPieces(hash, "Movie/a.bin", nil); len(healed) != 0 {
 		t.Fatalf("healDownloadFileBoundaryPieces = %v, want none for an internal missing piece", healed)
 	}
 	if c := impl.Piece(info.Piece(0)).Completion(); c.Complete {

@@ -220,8 +220,10 @@ func (t *downloadTorrentImpl) findFile(rel string) *downloadStorageFile {
 }
 
 // pieceSharedWithSurvivingFile reports whether piece p also covers another
-// non-deleted file that still has bytes on disk. A boundary piece can span two
-// neighbouring files, so removing one must keep the bit the other relies on.
+// non-deleted file that still has its slice of the piece on disk. A boundary
+// piece can span two neighbouring files, so removing one must keep the bit the
+// other relies on; a short leftover file that cannot provide its slice is not
+// a survivor.
 func (t *downloadTorrentImpl) pieceSharedWithSurvivingFile(p int, removed *downloadStorageFile) bool {
 	pieceStart := int64(p) * t.pieceLength
 	pieceEnd := pieceStart + t.pieceLength
@@ -233,7 +235,11 @@ func (t *downloadTorrentImpl) pieceSharedWithSurvivingFile(p int, removed *downl
 		if sf.offset+sf.length <= pieceStart || sf.offset >= pieceEnd {
 			continue
 		}
-		if st, err := os.Stat(sf.full); err == nil && st.Size() > 0 {
+		sliceEnd := sf.offset + sf.length
+		if pieceEnd < sliceEnd {
+			sliceEnd = pieceEnd
+		}
+		if st, err := os.Stat(sf.full); err == nil && st.Size() >= sliceEnd-sf.offset {
 			return true
 		}
 	}
@@ -254,7 +260,7 @@ func (t *downloadTorrentImpl) repairSharedBoundaryPieces() {
 	totalLength := t.torrentLength()
 	repaired := false
 	for i := range t.files {
-		if len(t.healBoundaryPiecesLocked(&t.files[i], tracked, totalLength)) > 0 {
+		if len(t.healBoundaryPiecesLocked(&t.files[i], tracked, nil, totalLength)) > 0 {
 			repaired = true
 		}
 	}
@@ -278,8 +284,10 @@ func (t *downloadTorrentImpl) torrentLength() int64 {
 // A piece crossing into a torrent file that is not tracked by the download can
 // never pass hash verification because that file's bytes are never written, so
 // once sf is full size on disk and every other piece of it is complete the
-// boundary piece is healed. The caller must hold t.mu.
-func (t *downloadTorrentImpl) healBoundaryPiecesLocked(sf *downloadStorageFile, tracked map[string]bool, totalLength int64) []int {
+// boundary piece is healed. active holds the torrent files the download task
+// is currently fetching: those must still receive their slice even when the
+// file does not exist on disk yet. The caller must hold t.mu.
+func (t *downloadTorrentImpl) healBoundaryPiecesLocked(sf *downloadStorageFile, tracked, active map[string]bool, totalLength int64) []int {
 	if sf.deleted || sf.length <= 0 || t.pieceLength <= 0 {
 		return nil
 	}
@@ -312,7 +320,7 @@ func (t *downloadTorrentImpl) healBoundaryPiecesLocked(sf *downloadStorageFile, 
 				break
 			}
 		}
-		if !othersComplete || t.pieceSharedWithSurvivingFile(p, sf) || t.pieceOverlapsTrackedFile(p, sf, tracked) {
+		if !othersComplete || t.pieceSharedWithSurvivingFile(p, sf) || t.pieceOverlapsTrackedFile(p, sf, tracked, active) {
 			continue
 		}
 		t.setPieceComplete(p, true)
@@ -322,9 +330,11 @@ func (t *downloadTorrentImpl) healBoundaryPiecesLocked(sf *downloadStorageFile, 
 }
 
 // pieceOverlapsTrackedFile reports whether piece p covers another torrent file
-// that the download metadata still tracks. A tracked neighbour may still get
-// its bytes written later, so its shared boundary piece must not be healed.
-func (t *downloadTorrentImpl) pieceOverlapsTrackedFile(p int, self *downloadStorageFile, tracked map[string]bool) bool {
+// that the download metadata tracks and that can still be written: either the
+// task is fetching it right now (active) or its file already has its slice on
+// disk. A tracked neighbour whose file is missing or too short for the slice
+// cannot supply those bytes, so it must not block healing forever.
+func (t *downloadTorrentImpl) pieceOverlapsTrackedFile(p int, self *downloadStorageFile, tracked, active map[string]bool) bool {
 	if len(tracked) == 0 {
 		return false
 	}
@@ -338,7 +348,17 @@ func (t *downloadTorrentImpl) pieceOverlapsTrackedFile(p int, self *downloadStor
 		if sf.offset+sf.length <= pieceStart || sf.offset >= pieceEnd {
 			continue
 		}
-		if tracked[sf.rel] {
+		if !tracked[sf.rel] {
+			continue
+		}
+		if active[sf.rel] {
+			return true
+		}
+		sliceEnd := sf.offset + sf.length
+		if pieceEnd < sliceEnd {
+			sliceEnd = pieceEnd
+		}
+		if st, err := os.Stat(sf.full); err == nil && st.Size() >= sliceEnd-sf.offset {
 			return true
 		}
 	}
@@ -346,16 +366,16 @@ func (t *downloadTorrentImpl) pieceOverlapsTrackedFile(p int, self *downloadStor
 }
 
 // healFileBoundaryPieces heals sf's unverifiable boundary pieces and flushes
-// the bitmap when a bit changed. tracked is passed in so metadata I/O does not
-// happen under t.mu.
-func (t *downloadTorrentImpl) healFileBoundaryPieces(rel string, tracked map[string]bool) []int {
+// the bitmap when a bit changed. tracked and active are passed in so metadata
+// I/O does not happen under t.mu.
+func (t *downloadTorrentImpl) healFileBoundaryPieces(rel string, tracked, active map[string]bool) []int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	sf := t.findFile(rel)
 	if sf == nil {
 		return nil
 	}
-	healed := t.healBoundaryPiecesLocked(sf, tracked, t.torrentLength())
+	healed := t.healBoundaryPiecesLocked(sf, tracked, active, t.torrentLength())
 	if len(healed) > 0 {
 		_ = t.flushPieces()
 	}
@@ -555,12 +575,14 @@ func (t *downloadTorrentImpl) fileWritten(rel string) int64 {
 
 // healDownloadFileBoundaryPieces heals the unverifiable boundary pieces of a
 // file in the open download storage and returns the healed piece indices.
-func healDownloadFileBoundaryPieces(hashHex, relPath string) []int {
+// active marks files the task is fetching, whose boundary pieces must stay
+// unhealed until their bytes are written.
+func healDownloadFileBoundaryPieces(hashHex, relPath string, active map[string]bool) []int {
 	impl := downloadStorageForHash(hashHex)
 	if impl == nil {
 		return nil
 	}
-	return impl.healFileBoundaryPieces(filepath.ToSlash(relPath), downloadTrackedPaths(hashHex))
+	return impl.healFileBoundaryPieces(filepath.ToSlash(relPath), downloadTrackedPaths(hashHex), active)
 }
 
 // flushDownloadStorage persists the live piece bitmap when it has unflushed
@@ -799,7 +821,9 @@ func (t *downloadTorrentImpl) getFile(sf *downloadStorageFile, create bool) (*os
 		return f, nil
 	}
 	if !downloadFileTracked(t.hash, sf.rel) {
-		sf.deleted = true
+		// Do not mark the file deleted here: it may be added to the download
+		// metadata later in the same task, and a stale deleted flag would make
+		// every later write skip it.
 		return nil, os.ErrNotExist
 	}
 	flags := os.O_RDWR

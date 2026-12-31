@@ -82,6 +82,10 @@ type downloadTask struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	done       chan struct{}
+	// audited records target files whose shared boundary pieces were already
+	// hash-checked in this task, so the repair runs once per target instead of
+	// re-reading boundary pieces every progress tick.
+	audited map[string]bool
 }
 
 type downloadManager struct {
@@ -273,6 +277,7 @@ func StartDownload(hashHex string, index int) (*DownloadStatus, error) {
 			ctx:      ctx,
 			cancel:   cancel,
 			done:     make(chan struct{}),
+			audited:  make(map[string]bool),
 		}
 		for _, f := range meta.Files {
 			dl, complete := downloadedFileState(hashHex, f.Path, f.Length)
@@ -443,6 +448,15 @@ func (t *downloadTask) run() {
 			}
 			if file != nil {
 				if isTarget {
+					if t.audited == nil {
+						t.audited = make(map[string]bool)
+					}
+					if !t.audited[fs.Path] {
+						t.audited[fs.Path] = true
+						for _, p := range auditDownloadFileBoundaryPieces(t.hash, fs.Path) {
+							tor.Piece(p).UpdateCompletion()
+						}
+					}
 					syncTargetFilePieces(tor, t.hash, file, fs.Path)
 				}
 				// The storage bitmap is authoritative: the torrent's cached
@@ -685,6 +699,22 @@ func (t *downloadTask) addTarget(index int) (bool, error) {
 			}
 		}
 	}
+	// A file that becomes a target again may carry a corrupt boundary bit from
+	// an earlier heal while its neighbour was untracked; audit it once more.
+	// The reset runs after the metadata save so the audit sees the file as
+	// tracked.
+	if index <= 0 {
+		t.mu.Lock()
+		t.audited = make(map[string]bool)
+		t.mu.Unlock()
+	} else if downloadFile != nil {
+		t.mu.Lock()
+		if t.audited == nil {
+			t.audited = make(map[string]bool)
+		}
+		delete(t.audited, downloadFile.Path)
+		t.mu.Unlock()
+	}
 	return true, nil
 }
 
@@ -745,7 +775,13 @@ func syncTargetFilePieces(tor *torrent.Torrent, hashHex string, file *torrent.Fi
 	if file.Priority() == torrent.PiecePriorityNone {
 		file.Download()
 	}
-	for _, p := range healDownloadFileBoundaryPieces(hashHex, relPath) {
+	active := make(map[string]bool)
+	for _, f := range tor.Files() {
+		if f.Priority() != torrent.PiecePriorityNone {
+			active[filepath.ToSlash(f.Path())] = true
+		}
+	}
+	for _, p := range healDownloadFileBoundaryPieces(hashHex, relPath, active) {
 		tor.Piece(p).UpdateCompletion()
 	}
 	for _, p := range clearDownloadFilePiecesBeyondSize(hashHex, relPath) {
