@@ -148,6 +148,9 @@ func verifyPieceOnDisk(hashHex string, info *metainfo.Info, files map[string]dow
 	if info == nil || info.PieceLength <= 0 || p < 0 || p >= info.NumPieces() {
 		return false
 	}
+	if len(info.Pieces) < (p+1)*20 {
+		return false
+	}
 	pieceStart := int64(p) * info.PieceLength
 	pieceEnd := pieceStart + info.PieceLength
 	var totalLength int64
@@ -382,8 +385,19 @@ func clearPiecesForFileOnDisk(hashHex, relPath string) []int {
 	return cleared
 }
 
+// piecesFileMu serialises read-modified-write of pieces.bin when no storage
+// impl is open, so concurrent status polls cannot lose a cleared bit or race
+// on the temporary file.
+var piecesFileMu sync.Mutex
+
 // writePiecesBitmap atomically replaces pieces.bin with bits.
 func writePiecesBitmap(hashHex string, bits []byte) bool {
+	piecesFileMu.Lock()
+	defer piecesFileMu.Unlock()
+	return writePiecesBitmapLocked(hashHex, bits)
+}
+
+func writePiecesBitmapLocked(hashHex string, bits []byte) bool {
 	bitsPath := filepath.Join(downloadDirForHash(hashHex), "pieces.bin")
 	tmp := bitsPath + ".tmp"
 	if err := os.WriteFile(tmp, bits, 0o644); err != nil {
@@ -406,6 +420,8 @@ func clearPiecesOnDisk(hashHex string, pieces []int) []int {
 		return nil
 	}
 	bitsPath := filepath.Join(downloadDirForHash(hashHex), "pieces.bin")
+	piecesFileMu.Lock()
+	defer piecesFileMu.Unlock()
 	bits, err := os.ReadFile(bitsPath)
 	if err != nil || len(bits) != (info.NumPieces()+7)/8 {
 		return nil
@@ -425,7 +441,7 @@ func clearPiecesOnDisk(hashHex string, pieces []int) []int {
 	if len(cleared) == 0 {
 		return nil
 	}
-	if !writePiecesBitmap(hashHex, bits) {
+	if !writePiecesBitmapLocked(hashHex, bits) {
 		return nil
 	}
 	return cleared
@@ -693,6 +709,115 @@ func downloadTrackedPaths(hashHex string) map[string]bool {
 	return tracked
 }
 
+// boundaryAuditCache memoises the SHA1 verification of complete boundary
+// pieces so the 1.5s status poll does not re-read up to 4 MB per piece on every
+// request. Entries are keyed by torrent, file, piece, bitmap contents and the
+// mtimes/sizes of every overlapping file, so clearing a bit, refetching a piece
+// or touching any file invalidates the entry.
+var boundaryAuditCache = struct {
+	mu      sync.Mutex
+	entries map[string]bool
+}{entries: make(map[string]bool)}
+
+const maxBoundaryAuditEntries = 1024
+
+// boundaryAuditKey builds the cache key for piece p of relPath: the torrent,
+// file, piece, the whole completion bitmap (a single bit change invalidates
+// the audit; the bitmap is a few KB) and the size/mtime of every file
+// overlapping the piece.
+func boundaryAuditKey(hashHex, relPath string, p int, bits []byte, files map[string]downloadInfoFile, info *metainfo.Info) string {
+	pieceStart := int64(p) * info.PieceLength
+	pieceEnd := pieceStart + info.PieceLength
+	h := sha1.New()
+	fmt.Fprintf(h, "%s|%s|%d|%x|", hashHex, relPath, p, sha1.Sum(bits))
+	for otherRel, of := range files {
+		if of.length <= 0 || of.offset+of.length <= pieceStart || of.offset >= pieceEnd {
+			continue
+		}
+		full, err := downloadFilePath(hashHex, otherRel)
+		if err != nil {
+			continue
+		}
+		fmt.Fprintf(h, "%s|%d|%d|", otherRel, of.offset, of.length)
+		if st, err := os.Stat(full); err == nil {
+			fmt.Fprintf(h, "%d|%d|", st.Size(), st.ModTime().UnixNano())
+		} else {
+			h.Write([]byte("missing|"))
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// zeroPieceHash reports whether piece p carries an all-zero SHA1, which only
+// happens in fixtures built without real piece hashes. Such a piece cannot be
+// verified, so the boundary audit trusts its completion bit instead of
+// clearing it.
+func zeroPieceHash(info *metainfo.Info, p int) bool {
+	if info == nil || len(info.Pieces) < (p+1)*20 {
+		return true
+	}
+	for _, b := range info.Pieces[p*20 : (p+1)*20] {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// verifiedBoundaryPieces verifies every boundary piece of fi that is marked
+// complete in bits against the metainfo SHA1. It returns the pieces whose
+// on-disk bytes hash correctly; a piece whose bytes are missing, short or
+// corrupted is absent from the result and, when fetching it again can produce
+// a valid hash, its completion bit is cleared so the next start re-fetches it.
+// Results are cached on the bitmap and overlapping file mtimes, so the status
+// poll hashes a boundary piece only once per change.
+func verifiedBoundaryPieces(hashHex string, info *metainfo.Info, files map[string]downloadInfoFile, tracked map[string]bool, bits []byte, relPath string, fi downloadInfoFile) map[int]bool {
+	pieces := fileBoundaryPieces(info, files, fi)
+	if len(pieces) == 0 {
+		return nil
+	}
+	rel := filepath.ToSlash(relPath)
+	okPieces := make(map[int]bool, len(pieces))
+	var wrong []int
+	for _, p := range pieces {
+		if p/8 >= len(bits) || bits[p/8]&(1<<uint(p%8)) == 0 {
+			continue
+		}
+		key := boundaryAuditKey(hashHex, rel, p, bits, files, info)
+		boundaryAuditCache.mu.Lock()
+		ok, cached := boundaryAuditCache.entries[key]
+		boundaryAuditCache.mu.Unlock()
+		if cached {
+			if ok {
+				okPieces[p] = true
+			}
+			continue
+		}
+		if zeroPieceHash(info, p) {
+			// A fixture with an all-zero piece hash has nothing to verify
+			// against; trust it instead of clearing every bit.
+			ok = true
+		} else {
+			ok = verifyPieceOnDisk(hashHex, info, files, p)
+		}
+		if ok {
+			okPieces[p] = true
+		} else if pieceRepairableByFetch(hashHex, info, files, tracked, p) {
+			wrong = append(wrong, p)
+		}
+		boundaryAuditCache.mu.Lock()
+		if len(boundaryAuditCache.entries) >= maxBoundaryAuditEntries {
+			boundaryAuditCache.entries = make(map[string]bool)
+		}
+		boundaryAuditCache.entries[key] = ok
+		boundaryAuditCache.mu.Unlock()
+	}
+	if len(wrong) > 0 {
+		clearDownloadPieces(hashHex, wrong)
+	}
+	return okPieces
+}
+
 // downloadedFileStateFromBitmap computes a file's progress from the piece
 // completion bitmap written by downloadStorage. It returns ok=false when the
 // torrent info or pieces.bin is unavailable, so the caller can fall back to the
@@ -768,6 +893,11 @@ func downloadedFileStateFromBits(hashHex string, info *metainfo.Info, files map[
 		ok       bool
 	}
 	spans := make([]pieceSpan, 0, p1-p0+1)
+	// Boundary pieces are shared with a neighbour file, so a complete bit can
+	// be set while this file's own slice of the piece is still zeros (a healed
+	// piece fetched before this file was tracked). Hash those pieces on disk
+	// and clear wrong bits so the next start re-fetches them.
+	boundaryOK := verifiedBoundaryPieces(hashHex, info, files, tracked, bits, relPath, fi)
 	for p := p0; p <= p1; p++ {
 		rawStart := int64(p) * pieceLen
 		rawEnd := rawStart + pieceLen
@@ -791,8 +921,11 @@ func downloadedFileStateFromBits(hashHex string, info *metainfo.Info, files map[
 		}
 		// A complete bit is only trusted when the file on disk covers the
 		// piece's end; a truncated or missing file must not report progress.
+		// A boundary piece must also verify by SHA1 or be healed below.
 		if p/8 < len(bits) && bits[p/8]&(1<<uint(p%8)) != 0 && size >= pieceEnd-fi.offset {
-			sp.ok = true
+			if !sp.boundary || boundaryOK[p] {
+				sp.ok = true
+			}
 		}
 		spans = append(spans, sp)
 	}

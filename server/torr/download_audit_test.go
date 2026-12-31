@@ -251,6 +251,73 @@ func mustLoadDownloadFiles(t *testing.T, hash string) map[string]downloadInfoFil
 	return files
 }
 
+// Status polling (downloadedFileState) must not trust a complete bit for a
+// shared boundary piece whose bytes no longer hash; it has to report the file
+// incomplete and clear the bit so the next start re-fetches it.
+func TestStatusAuditsCorruptBoundaryPiece(t *testing.T) {
+	setupDownloadTestDir(t)
+	hashObj := metainfo.NewHashFromHex(strings.Repeat("71", 20))
+	hash := hashObj.HexString()
+	info, a, b := hashedDownloadTestInfo(t)
+	saveSyncTestMeta(t, hash, info,
+		DownloadFileMeta{Id: 1, Path: "Movie/a.bin", Length: 6},
+		DownloadFileMeta{Id: 2, Path: "Movie/b.bin", Length: 6},
+	)
+	writeTestFileContent(t, hash, "Movie/a.bin", a)
+	corrupt := append([]byte{}, b...)
+	corrupt[0], corrupt[1] = 0, 0
+	writeTestFileContent(t, hash, "Movie/b.bin", corrupt)
+	writeTestPieces(t, hash, []byte{0b111})
+
+	// First poll: the shared boundary piece 1 spans both files and is corrupt
+	// for both, so a.bin must also report only its verified piece 0.
+	if dl, complete := downloadedFileState(hash, "Movie/a.bin", 6); dl != 4 || complete {
+		t.Fatalf("a.bin state = %d/%v, want 4/false", dl, complete)
+	}
+	// b.bin's boundary piece 1 is corrupt: report the missing slice, not
+	// complete, and bit 1 is cleared.
+	if dl, complete := downloadedFileState(hash, "Movie/b.bin", 6); dl != 4 || complete {
+		t.Fatalf("b.bin state = %d/%v, want 4/false", dl, complete)
+	}
+	bits, err := os.ReadFile(filepath.Join(downloadDirForHash(hash), "pieces.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bits) != 1 || bits[0] != 0b101 {
+		t.Fatalf("pieces.bin after status audit = %08b, want 00000101", bits)
+	}
+}
+
+// A valid complete boundary piece must stay complete across repeated status
+// polls, and the audit cache must not keep reporting a piece wrong after the
+// file is repaired and its bit restored.
+func TestStatusBoundaryAuditCachesValidPiece(t *testing.T) {
+	setupDownloadTestDir(t)
+	hashObj := metainfo.NewHashFromHex(strings.Repeat("72", 20))
+	hash := hashObj.HexString()
+	info, a, b := hashedDownloadTestInfo(t)
+	saveSyncTestMeta(t, hash, info,
+		DownloadFileMeta{Id: 1, Path: "Movie/a.bin", Length: 6},
+		DownloadFileMeta{Id: 2, Path: "Movie/b.bin", Length: 6},
+	)
+	writeTestFileContent(t, hash, "Movie/a.bin", a)
+	writeTestFileContent(t, hash, "Movie/b.bin", b)
+	writeTestPieces(t, hash, []byte{0b111})
+
+	for i := 0; i < 3; i++ {
+		if dl, complete := downloadedFileState(hash, "Movie/b.bin", 6); dl != 6 || !complete {
+			t.Fatalf("poll %d b.bin state = %d/%v, want 6/true", i, dl, complete)
+		}
+	}
+	bits, err := os.ReadFile(filepath.Join(downloadDirForHash(hash), "pieces.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bits) != 1 || bits[0] != 0b111 {
+		t.Fatalf("pieces.bin = %08b, want 00000111", bits)
+	}
+}
+
 // Guard that the hashed fixture really produces a valid piece hash, so the
 // audit tests fail on a broken fixture instead of passing trivially.
 func TestHashedDownloadTestInfoPieces(t *testing.T) {
