@@ -436,18 +436,24 @@ func (t *downloadTask) run() {
 				file = fileByPath[fs.Path]
 			}
 			if file != nil {
-				verified := fileDownloaded(file)
-				complete = verified >= fs.Length
-				done = verified
+				if isTarget {
+					syncTargetFilePieces(tor, t.hash, file, fs.Path)
+				}
+				// The storage bitmap is authoritative: the torrent's cached
+				// piece state does not learn about a piece cleared or healed
+				// in storage until it is resynchronised.
+				dl, doneComplete, ok := downloadedFileStateLive(t.hash, fs.Path, fs.Length)
+				if !ok {
+					verified := fileDownloaded(file)
+					dl = verified
+					doneComplete = verified >= fs.Length
+				}
+				done = dl
+				complete = doneComplete
 				if isTarget {
 					// Include bytes written for not-yet-verified pieces so the
 					// progress moves while a 4 MB piece is still in flight.
-					if written := downloadFileWritten(t.hash, fs.Path); written > 0 {
-						done += written
-						if done > fs.Length {
-							done = fs.Length
-						}
-					}
+					done, complete = downloadTaskFileProgress(fs.Length, done, downloadFileWritten(t.hash, fs.Path), complete, true)
 				}
 			} else {
 				// Not a target of this task (or missing from the torrent):
@@ -469,6 +475,7 @@ func (t *downloadTask) run() {
 		if !hasTarget {
 			allComplete = true
 		}
+		flushDownloadStorage(t.hash)
 		if allComplete {
 			t.state = DownloadDone
 			t.finished = time.Now().Unix()
@@ -682,6 +689,59 @@ func fileDownloaded(file *torrent.File) int64 {
 		}
 	}
 	return done
+}
+
+// syncTargetFilePieces keeps a target file's torrent state aligned with the
+// download storage. Boundary pieces that can never be verified because they
+// cross into an untracked torrent file are healed in storage, and pieces the
+// storage lost are refreshed in the torrent's cache so they are requested
+// again instead of leaving the task stuck at 100%.
+func syncTargetFilePieces(tor *torrent.Torrent, hashHex string, file *torrent.File, relPath string) {
+	if tor == nil || file == nil {
+		return
+	}
+	if file.Priority() == torrent.PiecePriorityNone {
+		file.Download()
+	}
+	for _, p := range healDownloadFileBoundaryPieces(hashHex, relPath) {
+		tor.Piece(p).UpdateCompletion()
+	}
+	for _, p := range clearDownloadFilePiecesBeyondSize(hashHex, relPath) {
+		tor.Piece(p).UpdateCompletion()
+	}
+	bits, pieceLen, ok := downloadStorageBitmap(hashHex)
+	if !ok || pieceLen <= 0 {
+		return
+	}
+	first := int(file.Offset() / pieceLen)
+	for i, ps := range file.State() {
+		p := first + i
+		stored := p/8 < len(bits) && bits[p/8]&(1<<uint(p%8)) != 0
+		if stored == ps.Complete {
+			continue
+		}
+		tor.Piece(p).UpdateCompletion()
+	}
+}
+
+// downloadTaskFileProgress combines verified storage bytes with bytes written
+// for in-flight pieces. While the file is incomplete the reported progress is
+// capped below its length so the UI cannot show 100% for a task that is still
+// waiting on pieces.
+func downloadTaskFileProgress(length, verified, written int64, complete, isTarget bool) (int64, bool) {
+	done := verified
+	if isTarget {
+		if written > 0 {
+			done += written
+			if done > length {
+				done = length
+			}
+		}
+		if !complete && length > 0 && done >= length {
+			done = length - 1
+		}
+	}
+	return done, complete
 }
 
 func (t *downloadTask) setDLTorrent(tor *torrent.Torrent) {

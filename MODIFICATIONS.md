@@ -38,6 +38,10 @@ Modifications made on 2026-12-30:
   from the metadata; removing the last file deletes the download directory.
   A boundary piece shared with a surviving neighbour file is not cleared on removal,
   and an already cleared boundary bit is healed when the neighbour is complete on disk.
+  The same heal applies while downloading: a boundary piece crossing into an untracked
+  neighbour cannot be verified and is restored when the file is otherwise complete.
+  Live status uses the storage bitmap, the torrent cache is resynchronised when a piece
+  is cleared or healed, and progress is capped below 100% until every piece is verified.
   Files currently being watched or read report `in_use` in the download status, and
   the UI asks for confirmation before deleting such a file.
 - **Download progress log.** The server logs progress once per second in its own

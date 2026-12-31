@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
 )
 
@@ -467,6 +468,166 @@ func TestDownloadStorageRepairsBoundaryPieceOnOpen(t *testing.T) {
 	}
 	if len(bits) != 1 || bits[0] != 0b110 {
 		t.Fatalf("pieces.bin after repair = %08b, want 110", bits)
+	}
+}
+
+func TestDownloadStorageMarkNotCompleteResetsWritten(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := metainfo.NewHashFromHex(strings.Repeat("7a", 20))
+	info := testDownloadInfo()
+	impl, err := newDownloadTorrentImpl(info, hash.HexString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer impl.Close()
+
+	piece0 := impl.Piece(info.Piece(0)).(*downloadPiece)
+	if _, err := piece0.WriteAt([]byte("ABCD"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := impl.fileWritten("Movie/a.bin"); got != 4 {
+		t.Fatalf("fileWritten = %d, want 4", got)
+	}
+	if err := piece0.MarkNotComplete(); err != nil {
+		t.Fatal(err)
+	}
+	if got := impl.fileWritten("Movie/a.bin"); got != 0 {
+		t.Fatalf("fileWritten after MarkNotComplete = %d, want 0", got)
+	}
+}
+
+func TestDownloadStorageClearPiecesBeyondTruncatedFile(t *testing.T) {
+	setupDownloadTestDir(t)
+	hash := metainfo.NewHashFromHex(strings.Repeat("7d", 20))
+	info := testDownloadInfo()
+	impl, err := newDownloadTorrentImpl(info, hash.HexString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer impl.Close()
+	if _, err := impl.Piece(info.Piece(0)).WriteAt([]byte("ABCD"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := impl.Piece(info.Piece(0)).MarkComplete(); err != nil {
+		t.Fatal(err)
+	}
+	aFull, err := downloadFilePath(hash.HexString(), "Movie/a.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Truncate the file so piece 0 no longer has its bytes on disk.
+	if err := os.Truncate(aFull, 2); err != nil {
+		t.Fatal(err)
+	}
+	cleared := impl.clearPiecesBeyondFileSize("Movie/a.bin")
+	if len(cleared) != 1 || cleared[0] != 0 {
+		t.Fatalf("clearPiecesBeyondFileSize = %v, want [0]", cleared)
+	}
+	if c := impl.Piece(info.Piece(0)).Completion(); c.Complete {
+		t.Fatal("piece 0 must be cleared for a truncated file")
+	}
+}
+
+func TestDownloadStorageHealsUntrackedBoundaryPieceLive(t *testing.T) {
+	setupDownloadTestDir(t)
+	hashObj := metainfo.NewHashFromHex(strings.Repeat("7b", 20))
+	hash := hashObj.HexString()
+	info := testDownloadInfo()
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only a.bin is tracked; b.bin's bytes are never written, so piece 1
+	// (a.bin[4:6] + b.bin[0:2]) can never pass hash verification.
+	meta := &DownloadMeta{
+		Hash:      hash,
+		Name:      "Movie",
+		Created:   1,
+		InfoBytes: infoBytes,
+		Files:     []DownloadFileMeta{{Id: 1, Path: "Movie/a.bin", Length: 6}},
+	}
+	if err := saveDownloadMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFullFile(t, hash, "Movie/a.bin", 6)
+
+	st, err := (downloadStorage{}).OpenTorrent(info, hashObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl := st.(*downloadTorrentImpl)
+	t.Cleanup(func() { impl.Close() })
+
+	// Complete piece 0 after the torrent opened, as a live download does. Healing
+	// at open cannot fire yet because piece 0 was still missing.
+	if err := impl.Piece(info.Piece(0)).MarkComplete(); err != nil {
+		t.Fatal(err)
+	}
+	if c := impl.Piece(info.Piece(1)).Completion(); c.Complete {
+		t.Fatal("piece 1 must not be complete before healing")
+	}
+	healed := healDownloadFileBoundaryPieces(hash, "Movie/a.bin")
+	if len(healed) != 1 || healed[0] != 1 {
+		t.Fatalf("healDownloadFileBoundaryPieces = %v, want [1]", healed)
+	}
+	if c := impl.Piece(info.Piece(1)).Completion(); !c.Complete {
+		t.Fatal("piece 1 was not healed to complete")
+	}
+	if c := impl.Piece(info.Piece(2)).Completion(); c.Complete {
+		t.Fatal("piece 2 belongs to untracked b.bin and must stay incomplete")
+	}
+	if dl, complete := downloadedFileState(hash, "Movie/a.bin", 6); dl != 6 || !complete {
+		t.Fatalf("downloadedFileState after heal = %d/%v, want 6/true", dl, complete)
+	}
+	bits, err := os.ReadFile(filepath.Join(downloadDirForHash(hash), "pieces.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bits) != 1 || bits[0] != 0b011 {
+		t.Fatalf("pieces.bin after heal = %08b, want 00000011", bits)
+	}
+}
+
+func TestDownloadStorageKeepsBoundaryForTrackedNeighbourLive(t *testing.T) {
+	setupDownloadTestDir(t)
+	hashObj := metainfo.NewHashFromHex(strings.Repeat("7c", 20))
+	hash := hashObj.HexString()
+	info := testDownloadInfo()
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// b.bin is tracked even though it is not on disk yet, so piece 1 may still
+	// be written by b.bin's download and must not be healed.
+	meta := &DownloadMeta{
+		Hash:      hash,
+		Name:      "Movie",
+		Created:   1,
+		InfoBytes: infoBytes,
+		Files: []DownloadFileMeta{
+			{Id: 1, Path: "Movie/a.bin", Length: 6},
+			{Id: 2, Path: "Movie/b.bin", Length: 6},
+		},
+	}
+	if err := saveDownloadMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFullFile(t, hash, "Movie/a.bin", 6)
+
+	st, err := (downloadStorage{}).OpenTorrent(info, hashObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl := st.(*downloadTorrentImpl)
+	t.Cleanup(func() { impl.Close() })
+	if err := impl.Piece(info.Piece(0)).MarkComplete(); err != nil {
+		t.Fatal(err)
+	}
+	if healed := healDownloadFileBoundaryPieces(hash, "Movie/a.bin"); len(healed) != 0 {
+		t.Fatalf("healDownloadFileBoundaryPieces = %v, want none for tracked neighbour", healed)
+	}
+	if dl, complete := downloadedFileState(hash, "Movie/a.bin", 6); dl != 4 || complete {
+		t.Fatalf("downloadedFileState = %d/%v, want 4/false", dl, complete)
 	}
 }
 

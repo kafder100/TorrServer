@@ -123,7 +123,7 @@ func pieceOverlapsTrackedFile(files map[string]downloadInfoFile, tracked map[str
 // overlaps the file in pieces.bin. It is used when a file is removed while no
 // download storage is open for the torrent.
 func clearPiecesForFileOnDisk(hashHex, relPath string) []int {
-	info, files, ok := loadDownloadInfo(hashHex)
+	info, files, _, ok := loadDownloadInfo(hashHex)
 	if !ok || info == nil || info.PieceLength <= 0 {
 		return nil
 	}
@@ -248,6 +248,7 @@ type downloadInfoCacheEntry struct {
 	metaSize int64
 	info     *metainfo.Info
 	files    map[string]downloadInfoFile
+	tracked  map[string]bool
 }
 
 // downloadInfoCache keeps the parsed metainfo.Info per torrent.json path.
@@ -258,32 +259,34 @@ var downloadInfoCache = struct {
 	entries map[string]*downloadInfoCacheEntry
 }{entries: make(map[string]*downloadInfoCacheEntry)}
 
-// loadDownloadInfo returns the parsed torrent info and the per-file offsets
-// keyed by slash-separated torrent path. It reports false when torrent.json is
-// missing or carries no decodable info_bytes.
-func loadDownloadInfo(hashHex string) (*metainfo.Info, map[string]downloadInfoFile, bool) {
+// loadDownloadInfo returns the parsed torrent info, the per-file offsets keyed
+// by slash-separated torrent path and the paths still listed in the saved
+// download metadata. It reports false when torrent.json is missing or carries
+// no decodable info_bytes.
+func loadDownloadInfo(hashHex string) (*metainfo.Info, map[string]downloadInfoFile, map[string]bool, bool) {
 	metaPath := downloadMetaPath(hashHex)
 	st, err := os.Stat(metaPath)
 	if err != nil {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	downloadInfoCache.mu.Lock()
 	if e := downloadInfoCache.entries[metaPath]; e != nil && e.metaMod.Equal(st.ModTime()) && e.metaSize == st.Size() {
-		info, files := e.info, e.files
+		info, files, tracked := e.info, e.files, e.tracked
 		downloadInfoCache.mu.Unlock()
 		if info == nil {
-			return nil, nil, false
+			return nil, nil, nil, false
 		}
-		return info, files, true
+		return info, files, tracked, true
 	}
 	downloadInfoCache.mu.Unlock()
 
 	meta, err := LoadDownloadMeta(hashHex)
 	if err != nil || meta == nil {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	var info *metainfo.Info
 	var files map[string]downloadInfoFile
+	var tracked map[string]bool
 	if len(meta.InfoBytes) > 0 {
 		var parsed metainfo.Info
 		if err := bencode.Unmarshal(meta.InfoBytes, &parsed); err == nil {
@@ -294,6 +297,10 @@ func loadDownloadInfo(hashHex string) (*metainfo.Info, map[string]downloadInfoFi
 				rel := strings.Join(append([]string{parsed.BestName()}, fi.BestPath()...), "/")
 				files[filepath.ToSlash(rel)] = downloadInfoFile{offset: offset, length: fi.Length}
 				offset += fi.Length
+			}
+			tracked = make(map[string]bool, len(meta.Files))
+			for _, f := range meta.Files {
+				tracked[filepath.ToSlash(f.Path)] = true
 			}
 		}
 	}
@@ -306,12 +313,24 @@ func loadDownloadInfo(hashHex string) (*metainfo.Info, map[string]downloadInfoFi
 		metaSize: st.Size(),
 		info:     info,
 		files:    files,
+		tracked:  tracked,
 	}
 	downloadInfoCache.mu.Unlock()
 	if info == nil {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
-	return info, files, true
+	return info, files, tracked, true
+}
+
+// downloadTrackedPaths returns the torrent file paths kept in the saved
+// download metadata, using the cached metadata parse. It returns nil when the
+// metadata cannot be parsed.
+func downloadTrackedPaths(hashHex string) map[string]bool {
+	_, _, tracked, ok := loadDownloadInfo(hashHex)
+	if !ok {
+		return nil
+	}
+	return tracked
 }
 
 // downloadedFileStateFromBitmap computes a file's progress from the piece
@@ -319,7 +338,7 @@ func loadDownloadInfo(hashHex string) (*metainfo.Info, map[string]downloadInfoFi
 // torrent info or pieces.bin is unavailable, so the caller can fall back to the
 // size-based check used by older reader-based downloads.
 func downloadedFileStateFromBitmap(hashHex, relPath string, length int64) (int64, bool, bool) {
-	info, files, ok := loadDownloadInfo(hashHex)
+	info, files, tracked, ok := loadDownloadInfo(hashHex)
 	if !ok {
 		return 0, false, false
 	}
@@ -330,6 +349,9 @@ func downloadedFileStateFromBitmap(hashHex, relPath string, length int64) (int64
 	if length == 0 {
 		return 0, true, true
 	}
+	if info.PieceLength <= 0 {
+		return 0, false, false
+	}
 	bits, err := os.ReadFile(filepath.Join(downloadDirForHash(hashHex), "pieces.bin"))
 	if err != nil {
 		return 0, false, false
@@ -338,6 +360,22 @@ func downloadedFileStateFromBitmap(hashHex, relPath string, length int64) (int64
 		// A mismatched bitmap is ignored by downloadStorage as well, so every
 		// piece has to be fetched again.
 		return 0, false, true
+	}
+	return downloadedFileStateFromBits(hashHex, info, files, tracked, bits, relPath, length)
+}
+
+// downloadedFileStateFromBits computes a file's verified bytes and
+// completeness from a piece completion bitmap. tracked marks the torrent files
+// still kept by the download metadata; a boundary piece whose only overlapping
+// neighbours are untracked can never pass hash verification, so it is healed
+// once the file is full size and all its other pieces are complete.
+func downloadedFileStateFromBits(hashHex string, info *metainfo.Info, files map[string]downloadInfoFile, tracked map[string]bool, bits []byte, relPath string, length int64) (int64, bool, bool) {
+	fi, ok := files[filepath.ToSlash(relPath)]
+	if !ok || fi.length != length {
+		return 0, false, false
+	}
+	if length == 0 {
+		return 0, true, true
 	}
 	pieceLen := info.PieceLength
 	if pieceLen <= 0 {
@@ -403,11 +441,7 @@ func downloadedFileStateFromBitmap(hashHex, relPath string, length int64) (int64
 	// cannot be re-verified because the neighbour's bytes are gone, so heal it
 	// when this file is full size, every other piece is verified, and no
 	// surviving or tracked neighbour overlaps it.
-	if trackedMeta, err := LoadDownloadMeta(hashHex); err == nil && trackedMeta != nil && size == length && len(spans) > 1 {
-		tracked := make(map[string]bool, len(trackedMeta.Files))
-		for _, f := range trackedMeta.Files {
-			tracked[filepath.ToSlash(f.Path)] = true
-		}
+	if tracked != nil && size == length && len(spans) > 1 {
 		for i := range spans {
 			if spans[i].ok || !spans[i].boundary {
 				continue
@@ -450,13 +484,38 @@ func downloadedFileStateFromBitmap(hashHex, relPath string, length int64) (int64
 	return downloaded, complete, true
 }
 
+// downloadStorageBitmap returns a snapshot of an open download storage's piece
+// completion bitmap together with its piece length.
+func downloadStorageBitmap(hashHex string) ([]byte, int64, bool) {
+	impl := downloadStorageForHash(hashHex)
+	if impl == nil {
+		return nil, 0, false
+	}
+	return impl.piecesSnapshot()
+}
+
+// downloadedFileStateLive prefers the bitmap of the open download storage over
+// pieces.bin, so progress and completeness include verified pieces that have
+// not been flushed to disk yet.
+func downloadedFileStateLive(hashHex, relPath string, length int64) (int64, bool, bool) {
+	if bits, pieceLen, ok := downloadStorageBitmap(hashHex); ok {
+		info, files, tracked, infoOK := loadDownloadInfo(hashHex)
+		if infoOK && pieceLen == info.PieceLength {
+			if dl, complete, ok := downloadedFileStateFromBits(hashHex, info, files, tracked, bits, relPath, length); ok {
+				return dl, complete, true
+			}
+		}
+	}
+	return downloadedFileStateFromBitmap(hashHex, relPath, length)
+}
+
 // downloadedFileState reports how many bytes of a file are already on disk and
 // whether the final file is complete. When the torrent was downloaded through
 // direct-to-disk storage, completeness comes from the verified piece bitmap:
 // the file reaches its full size long before every piece is written, so the
 // size alone would report zero-filled files as complete.
 func downloadedFileState(hashHex, relPath string, length int64) (int64, bool) {
-	if dl, complete, ok := downloadedFileStateFromBitmap(hashHex, relPath, length); ok {
+	if dl, complete, ok := downloadedFileStateLive(hashHex, relPath, length); ok {
 		return dl, complete
 	}
 	dest, err := downloadFilePath(hashHex, relPath)

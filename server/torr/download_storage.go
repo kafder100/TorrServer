@@ -172,61 +172,122 @@ func (t *downloadTorrentImpl) pieceSharedWithSurvivingFile(p int, removed *downl
 // an earlier file removal cleared even though the surviving neighbour is
 // complete on disk. The piece cannot be re-verified because the removed
 // neighbour's bytes are gone, so heal it when the surviving file has its full
-// size, every other piece is complete, and no other file on disk overlaps it.
+// size, every other piece is complete, and no other tracked or on-disk file
+// overlaps it.
 func (t *downloadTorrentImpl) repairSharedBoundaryPieces() {
 	if t.pieceLength <= 0 {
 		return
 	}
-	var totalLength int64
-	for i := range t.files {
-		if end := t.files[i].offset + t.files[i].length; end > totalLength {
-			totalLength = end
-		}
-	}
+	tracked := downloadTrackedPaths(t.hash)
+	totalLength := t.torrentLength()
 	repaired := false
 	for i := range t.files {
-		sf := &t.files[i]
-		if sf.deleted || sf.length <= 0 {
-			continue
-		}
-		st, err := os.Stat(sf.full)
-		if err != nil || st.Size() != sf.length {
-			continue
-		}
-		p0 := int(sf.offset / t.pieceLength)
-		p1 := int((sf.offset + sf.length - 1) / t.pieceLength)
-		if p1-p0 < 1 {
-			continue
-		}
-		for p := p0; p <= p1; p++ {
-			if t.pieceComplete(p) {
-				continue
-			}
-			rawStart := int64(p) * t.pieceLength
-			rawEnd := rawStart + t.pieceLength
-			if rawEnd > totalLength {
-				rawEnd = totalLength
-			}
-			if rawStart >= sf.offset && rawEnd <= sf.offset+sf.length {
-				continue
-			}
-			othersComplete := true
-			for q := p0; q <= p1; q++ {
-				if q != p && !t.pieceComplete(q) {
-					othersComplete = false
-					break
-				}
-			}
-			if !othersComplete || t.pieceSharedWithSurvivingFile(p, sf) {
-				continue
-			}
-			t.setPieceComplete(p, true)
+		if len(t.healBoundaryPiecesLocked(&t.files[i], tracked, totalLength)) > 0 {
 			repaired = true
 		}
 	}
 	if repaired {
 		_ = t.flushPieces()
 	}
+}
+
+// torrentLength returns the total byte length of all files in the torrent.
+func (t *downloadTorrentImpl) torrentLength() int64 {
+	var total int64
+	for i := range t.files {
+		if end := t.files[i].offset + t.files[i].length; end > total {
+			total = end
+		}
+	}
+	return total
+}
+
+// healBoundaryPiecesLocked marks unverifiable boundary pieces of sf complete.
+// A piece crossing into a torrent file that is not tracked by the download can
+// never pass hash verification because that file's bytes are never written, so
+// once sf is full size on disk and every other piece of it is complete the
+// boundary piece is healed. The caller must hold t.mu.
+func (t *downloadTorrentImpl) healBoundaryPiecesLocked(sf *downloadStorageFile, tracked map[string]bool, totalLength int64) []int {
+	if sf.deleted || sf.length <= 0 || t.pieceLength <= 0 {
+		return nil
+	}
+	st, err := os.Stat(sf.full)
+	if err != nil || st.Size() != sf.length {
+		return nil
+	}
+	p0 := int(sf.offset / t.pieceLength)
+	p1 := int((sf.offset + sf.length - 1) / t.pieceLength)
+	if p1-p0 < 1 {
+		return nil
+	}
+	var healed []int
+	for p := p0; p <= p1; p++ {
+		if t.pieceComplete(p) {
+			continue
+		}
+		rawStart := int64(p) * t.pieceLength
+		rawEnd := rawStart + t.pieceLength
+		if rawEnd > totalLength {
+			rawEnd = totalLength
+		}
+		if rawStart >= sf.offset && rawEnd <= sf.offset+sf.length {
+			continue
+		}
+		othersComplete := true
+		for q := p0; q <= p1; q++ {
+			if q != p && !t.pieceComplete(q) {
+				othersComplete = false
+				break
+			}
+		}
+		if !othersComplete || t.pieceSharedWithSurvivingFile(p, sf) || t.pieceOverlapsTrackedFile(p, sf, tracked) {
+			continue
+		}
+		t.setPieceComplete(p, true)
+		healed = append(healed, p)
+	}
+	return healed
+}
+
+// pieceOverlapsTrackedFile reports whether piece p covers another torrent file
+// that the download metadata still tracks. A tracked neighbour may still get
+// its bytes written later, so its shared boundary piece must not be healed.
+func (t *downloadTorrentImpl) pieceOverlapsTrackedFile(p int, self *downloadStorageFile, tracked map[string]bool) bool {
+	if len(tracked) == 0 {
+		return false
+	}
+	pieceStart := int64(p) * t.pieceLength
+	pieceEnd := pieceStart + t.pieceLength
+	for i := range t.files {
+		sf := &t.files[i]
+		if sf == self || sf.length <= 0 {
+			continue
+		}
+		if sf.offset+sf.length <= pieceStart || sf.offset >= pieceEnd {
+			continue
+		}
+		if tracked[sf.rel] {
+			return true
+		}
+	}
+	return false
+}
+
+// healFileBoundaryPieces heals sf's unverifiable boundary pieces and flushes
+// the bitmap when a bit changed. tracked is passed in so metadata I/O does not
+// happen under t.mu.
+func (t *downloadTorrentImpl) healFileBoundaryPieces(rel string, tracked map[string]bool) []int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	sf := t.findFile(rel)
+	if sf == nil {
+		return nil
+	}
+	healed := t.healBoundaryPiecesLocked(sf, tracked, t.torrentLength())
+	if len(healed) > 0 {
+		_ = t.flushPieces()
+	}
+	return healed
 }
 
 // removeFile marks a file as deleted, closes its handle and clears the
@@ -420,12 +481,92 @@ func (t *downloadTorrentImpl) fileWritten(rel string) int64 {
 	return sf.written
 }
 
+// healDownloadFileBoundaryPieces heals the unverifiable boundary pieces of a
+// file in the open download storage and returns the healed piece indices.
+func healDownloadFileBoundaryPieces(hashHex, relPath string) []int {
+	impl := downloadStorageForHash(hashHex)
+	if impl == nil {
+		return nil
+	}
+	return impl.healFileBoundaryPieces(filepath.ToSlash(relPath), downloadTrackedPaths(hashHex))
+}
+
+// flushDownloadStorage persists the live piece bitmap when it has unflushed
+// changes older than the flush interval. The task loop calls it so pieces
+// completed just before a stall are not lost on restart.
+func flushDownloadStorage(hashHex string) {
+	impl := downloadStorageForHash(hashHex)
+	if impl == nil {
+		return
+	}
+	impl.mu.Lock()
+	defer impl.mu.Unlock()
+	if impl.dirty && time.Since(impl.lastFlush) >= 5*time.Second {
+		_ = impl.flushPieces()
+	}
+}
+
 func downloadFileWritten(hashHex, relPath string) int64 {
 	impl := downloadStorageForHash(hashHex)
 	if impl == nil {
 		return 0
 	}
 	return impl.fileWritten(filepath.ToSlash(relPath))
+}
+
+// clearPiecesBeyondFileSize drops completion bits for pieces of rel that
+// extend past the file's current size on disk. A truncated file cannot serve
+// those pieces, so the bits must go and the torrent has to fetch them again.
+func (t *downloadTorrentImpl) clearPiecesBeyondFileSize(rel string) []int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	sf := t.findFile(rel)
+	if sf == nil || sf.deleted || sf.length <= 0 || t.pieceLength <= 0 {
+		return nil
+	}
+	st, err := os.Stat(sf.full)
+	if err != nil || st.Size() >= sf.length {
+		return nil
+	}
+	start := sf.offset + st.Size()
+	end := sf.offset + sf.length
+	p0 := int(start / t.pieceLength)
+	p1 := int((end - 1) / t.pieceLength)
+	var cleared []int
+	for p := p0; p <= p1; p++ {
+		if !t.pieceComplete(p) {
+			continue
+		}
+		t.setPieceComplete(p, false)
+		cleared = append(cleared, p)
+	}
+	if len(cleared) > 0 {
+		_ = t.flushPieces()
+	}
+	return cleared
+}
+
+// clearDownloadFilePiecesBeyondSize clears truncated-file pieces in the open
+// download storage and returns the cleared piece indices.
+func clearDownloadFilePiecesBeyondSize(hashHex, relPath string) []int {
+	impl := downloadStorageForHash(hashHex)
+	if impl == nil {
+		return nil
+	}
+	return impl.clearPiecesBeyondFileSize(filepath.ToSlash(relPath))
+}
+
+// piecesSnapshot copies the in-memory completion bitmap and piece length.
+func (t *downloadTorrentImpl) piecesSnapshot() ([]byte, int64, bool) {
+	if t == nil {
+		return nil, 0, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.pieces) == 0 || t.pieceLength <= 0 {
+		return nil, 0, false
+	}
+	return append([]byte(nil), t.pieces...), t.pieceLength, true
 }
 
 func (t *downloadTorrentImpl) pieceComplete(index int) bool {
@@ -654,15 +795,10 @@ func (p *downloadPiece) ReadAt(b []byte, off int64) (int, error) {
 	return read, nil
 }
 
-func (p *downloadPiece) MarkComplete() error {
-	t := p.impl
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.setPieceComplete(p.index, true)
-	// The piece's bytes are now counted as verified, so drop them from the
-	// partial-written progress to avoid double counting.
-	pieceStart := p.offset
-	pieceEnd := p.offset + p.length
+// dropPieceWrittenLocked removes the piece's bytes from the per-file partial
+// progress, so a verified or rejected piece is neither counted twice nor kept
+// as progress after its data is invalid. The caller must hold t.mu.
+func (t *downloadTorrentImpl) dropPieceWrittenLocked(pieceStart, pieceEnd int64) {
 	for i := range t.files {
 		sf := &t.files[i]
 		start := pieceStart
@@ -680,6 +816,16 @@ func (p *downloadPiece) MarkComplete() error {
 			}
 		}
 	}
+}
+
+func (p *downloadPiece) MarkComplete() error {
+	t := p.impl
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.setPieceComplete(p.index, true)
+	// The piece's bytes are now counted as verified, so drop them from the
+	// partial-written progress to avoid double counting.
+	t.dropPieceWrittenLocked(p.offset, p.offset+p.length)
 	if time.Since(t.lastFlush) >= 5*time.Second {
 		_ = t.flushPieces()
 	}
@@ -691,6 +837,9 @@ func (p *downloadPiece) MarkNotComplete() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.setPieceComplete(p.index, false)
+	// The piece was rejected and will be written again; keeping its written
+	// bytes would make progress reach 100% while the piece is still missing.
+	t.dropPieceWrittenLocked(p.offset, p.offset+p.length)
 	if time.Since(t.lastFlush) >= 5*time.Second {
 		_ = t.flushPieces()
 	}
